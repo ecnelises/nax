@@ -1,0 +1,1007 @@
+module;
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <expected>
+#include <filesystem>
+#include <format>
+#include <iostream>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#  include <io.h>
+#else
+#  include <cerrno>
+#  include <fcntl.h>
+#  include <grp.h>
+#  include <pwd.h>
+#  include <sys/ioctl.h>
+#  include <sys/stat.h>
+#  include <sys/types.h>
+#  include <termios.h>
+#  include <unistd.h>
+#  if defined(__APPLE__)
+#    include <sys/clonefile.h>
+#    include <sys/xattr.h>
+#  elif defined(__linux__)
+#    include <linux/fs.h>
+#    include <sys/xattr.h>
+#  endif
+#endif
+
+export module nax.platform;
+
+import nax.core;
+
+namespace nax {
+
+namespace fs = std::filesystem;
+
+export enum class EntryKind : std::uint8_t {
+  Regular = 0,
+  Directory = 1,
+  Symlink = 2,
+  Hardlink = 3,
+};
+
+export struct NativeMetadata {
+  EntryKind kind = EntryKind::Regular;
+  std::uint64_t size = 0;
+  std::int64_t mtime_ns = 0;
+  std::int64_t btime_ns = 0;
+
+  bool has_posix = false;
+  std::uint32_t posix_mode = 0644;
+  std::uint32_t uid = 0;
+  std::uint32_t gid = 0;
+  std::string uname;
+  std::string gname;
+
+  bool has_bsd_flags = false;
+  std::uint32_t bsd_flags = 0;
+
+  bool has_win_attrs = false;
+  std::uint32_t win_attrs = 0;
+
+  // Ephemeral device/inode metadata used during archive creation for hardlink detection
+  std::uint64_t dev = 0;
+  std::uint64_t ino = 0;
+  std::uint64_t nlink = 1;
+
+  std::string symlink_target;
+  std::vector<std::pair<std::string, std::vector<std::byte>>> xattrs;
+};
+
+export struct TerminalInfo {
+  bool is_tty = false;
+  bool color_enabled = false;
+  int width = 80;
+};
+
+#if !defined(_WIN32)
+inline Error errno_error(ErrorCode code, std::string_view context, int err = errno) {
+  return make_error(code, std::format("{}: {}", context, std::strerror(err)));
+}
+#else
+inline Error win32_error(ErrorCode code, std::string_view context, DWORD err = GetLastError()) {
+  LPSTR msg_buf = nullptr;
+  DWORD len = FormatMessageA(
+      FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+      nullptr, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+      reinterpret_cast<LPSTR>(&msg_buf), 0, nullptr);
+  std::string msg = len > 0 && msg_buf ? std::string(msg_buf, len) : std::format("Win32 error {}", err);
+  if (msg_buf) LocalFree(msg_buf);
+  while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) {
+    msg.pop_back();
+  }
+  return make_error(code, std::format("{}: {}", context, msg));
+}
+#endif
+
+export enum class FileOpenMode {
+  ReadOnly,
+  CreateTruncateReadWrite,
+  ReadWriteExisting,
+};
+
+export class RandomAccessFile {
+ public:
+  RandomAccessFile() = default;
+  ~RandomAccessFile() { close(); }
+
+  RandomAccessFile(const RandomAccessFile&) = delete;
+  RandomAccessFile& operator=(const RandomAccessFile&) = delete;
+
+  RandomAccessFile(RandomAccessFile&& other) noexcept : handle_(other.handle_) {
+#if defined(_WIN32)
+    other.handle_ = INVALID_HANDLE_VALUE;
+#else
+    other.handle_ = -1;
+#endif
+  }
+
+  RandomAccessFile& operator=(RandomAccessFile&& other) noexcept {
+    if (this != &other) {
+      close();
+      handle_ = other.handle_;
+#if defined(_WIN32)
+      other.handle_ = INVALID_HANDLE_VALUE;
+#else
+      other.handle_ = -1;
+#endif
+    }
+    return *this;
+  }
+
+  [[nodiscard]] static Result<RandomAccessFile> open(const fs::path& path, FileOpenMode mode) {
+    RandomAccessFile f;
+#if defined(_WIN32)
+    DWORD access = GENERIC_READ;
+    DWORD disp = OPEN_EXISTING;
+    if (mode == FileOpenMode::CreateTruncateReadWrite) {
+      access = GENERIC_READ | GENERIC_WRITE;
+      disp = CREATE_ALWAYS;
+    } else if (mode == FileOpenMode::ReadWriteExisting) {
+      access = GENERIC_READ | GENERIC_WRITE;
+      disp = OPEN_EXISTING;
+    }
+    HANDLE h = CreateFileW(path.c_str(), access, FILE_SHARE_READ, nullptr, disp,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+      return std::unexpected(win32_error(ErrorCode::IoError, std::format("open '{}'", path.string())));
+    }
+    f.handle_ = h;
+#else
+    int flags = O_RDONLY;
+    if (mode == FileOpenMode::CreateTruncateReadWrite) {
+      flags = O_RDWR | O_CREAT | O_TRUNC;
+    } else if (mode == FileOpenMode::ReadWriteExisting) {
+      flags = O_RDWR;
+    }
+#  ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#  endif
+    int fd = ::open(path.c_str(), flags, 0644);
+    if (fd < 0) {
+      return std::unexpected(errno_error(ErrorCode::IoError, std::format("open '{}'", path.string())));
+    }
+    f.handle_ = fd;
+#endif
+    return f;
+  }
+
+  [[nodiscard]] bool is_open() const noexcept {
+#if defined(_WIN32)
+    return handle_ != INVALID_HANDLE_VALUE;
+#else
+    return handle_ >= 0;
+#endif
+  }
+
+  void close() noexcept {
+#if defined(_WIN32)
+    if (handle_ != INVALID_HANDLE_VALUE) {
+      CloseHandle(handle_);
+      handle_ = INVALID_HANDLE_VALUE;
+    }
+#else
+    if (handle_ >= 0) {
+      ::close(handle_);
+      handle_ = -1;
+    }
+#endif
+  }
+
+  [[nodiscard]] Result<std::uint64_t> size() const {
+    if (!is_open()) return fail(ErrorCode::IoError, "File not open");
+#if defined(_WIN32)
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(handle_, &sz)) {
+      return std::unexpected(win32_error(ErrorCode::IoError, "GetFileSizeEx"));
+    }
+    return static_cast<std::uint64_t>(sz.QuadPart);
+#else
+    struct stat st{};
+    if (::fstat(handle_, &st) != 0) {
+      return std::unexpected(errno_error(ErrorCode::IoError, "fstat"));
+    }
+    return static_cast<std::uint64_t>(st.st_size);
+#endif
+  }
+
+  [[nodiscard]] Result<void> read_at(std::uint64_t offset, std::span<std::byte> buf) const {
+    if (!is_open()) return fail(ErrorCode::IoError, "File not open");
+    std::size_t done = 0;
+    while (done < buf.size()) {
+#if defined(_WIN32)
+      OVERLAPPED ov{};
+      const std::uint64_t cur = offset + done;
+      ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFULL);
+      ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
+      const DWORD to_read = static_cast<DWORD>(
+          std::min<std::size_t>(buf.size() - done, 0x7FFF0000ULL));
+      DWORD got = 0;
+      if (!ReadFile(handle_, buf.data() + done, to_read, &got, &ov)) {
+        return std::unexpected(win32_error(ErrorCode::IoError, "ReadFile"));
+      }
+      if (got == 0) {
+        return fail(ErrorCode::FormatError, "Unexpected EOF during positional read");
+      }
+      done += got;
+#else
+      const ssize_t got = ::pread(handle_, buf.data() + done, buf.size() - done,
+                                  static_cast<off_t>(offset + done));
+      if (got < 0) {
+        if (errno == EINTR) continue;
+        return std::unexpected(errno_error(ErrorCode::IoError, "pread"));
+      }
+      if (got == 0) {
+        return fail(ErrorCode::FormatError, "Unexpected EOF during pread");
+      }
+      done += static_cast<std::size_t>(got);
+#endif
+    }
+    return {};
+  }
+
+  [[nodiscard]] Result<std::size_t> read_up_to_at(std::uint64_t offset, std::span<std::byte> buf) const {
+    if (!is_open()) return fail(ErrorCode::IoError, "File not open");
+    std::size_t done = 0;
+    while (done < buf.size()) {
+#if defined(_WIN32)
+      OVERLAPPED ov{};
+      const std::uint64_t cur = offset + done;
+      ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFULL);
+      ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
+      const DWORD to_read = static_cast<DWORD>(
+          std::min<std::size_t>(buf.size() - done, 0x7FFF0000ULL));
+      DWORD got = 0;
+      if (!ReadFile(handle_, buf.data() + done, to_read, &got, &ov)) {
+        if (GetLastError() == ERROR_HANDLE_EOF) break;
+        return std::unexpected(win32_error(ErrorCode::IoError, "ReadFile"));
+      }
+      if (got == 0) break;
+      done += got;
+#else
+      const ssize_t got = ::pread(handle_, buf.data() + done, buf.size() - done,
+                                  static_cast<off_t>(offset + done));
+      if (got < 0) {
+        if (errno == EINTR) continue;
+        return std::unexpected(errno_error(ErrorCode::IoError, "pread"));
+      }
+      if (got == 0) break;
+      done += static_cast<std::size_t>(got);
+#endif
+    }
+    return done;
+  }
+
+  [[nodiscard]] Result<void> write_at(std::uint64_t offset, std::span<const std::byte> buf) const {
+    if (!is_open()) return fail(ErrorCode::IoError, "File not open");
+    std::size_t done = 0;
+    while (done < buf.size()) {
+#if defined(_WIN32)
+      OVERLAPPED ov{};
+      const std::uint64_t cur = offset + done;
+      ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFULL);
+      ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
+      const DWORD to_write = static_cast<DWORD>(
+          std::min<std::size_t>(buf.size() - done, 0x7FFF0000ULL));
+      DWORD written = 0;
+      if (!WriteFile(handle_, buf.data() + done, to_write, &written, &ov)) {
+        return std::unexpected(win32_error(ErrorCode::IoError, "WriteFile"));
+      }
+      if (written == 0) {
+        return fail(ErrorCode::IoError, "Zero bytes written in WriteFile");
+      }
+      done += written;
+#else
+      const ssize_t written = ::pwrite(handle_, buf.data() + done, buf.size() - done,
+                                       static_cast<off_t>(offset + done));
+      if (written < 0) {
+        if (errno == EINTR) continue;
+        return std::unexpected(errno_error(ErrorCode::IoError, "pwrite"));
+      }
+      done += static_cast<std::size_t>(written);
+#endif
+    }
+    return {};
+  }
+
+  [[nodiscard]] Result<void> truncate(std::uint64_t new_size) const {
+    if (!is_open()) return fail(ErrorCode::IoError, "File not open");
+#if defined(_WIN32)
+    LARGE_INTEGER pos{};
+    pos.QuadPart = static_cast<LONGLONG>(new_size);
+    if (!SetFilePointerEx(handle_, pos, nullptr, FILE_BEGIN) || !SetEndOfFile(handle_)) {
+      return std::unexpected(win32_error(ErrorCode::IoError, "SetEndOfFile"));
+    }
+#else
+    while (::ftruncate(handle_, static_cast<off_t>(new_size)) != 0) {
+      if (errno == EINTR) continue;
+      return std::unexpected(errno_error(ErrorCode::IoError, "ftruncate"));
+    }
+#endif
+    return {};
+  }
+
+  [[nodiscard]] Result<void> sync() const {
+    if (!is_open()) return fail(ErrorCode::IoError, "File not open");
+#if defined(_WIN32)
+    if (!FlushFileBuffers(handle_)) {
+      return std::unexpected(win32_error(ErrorCode::IoError, "FlushFileBuffers"));
+    }
+#else
+    while (::fsync(handle_) != 0) {
+      if (errno == EINTR) continue;
+      if (errno == EINVAL) break;
+      return std::unexpected(errno_error(ErrorCode::IoError, "fsync"));
+    }
+#endif
+    return {};
+  }
+
+ private:
+#if defined(_WIN32)
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+  int handle_ = -1;
+#endif
+};
+
+export [[nodiscard]] inline Result<bool> clone_file_cow(const fs::path& src, const fs::path& dst) {
+#if defined(__APPLE__)
+  std::error_code ec;
+  fs::remove(dst, ec);
+  if (::clonefile(src.c_str(), dst.c_str(), 0) == 0) {
+    return true;
+  }
+  if (errno == ENOTSUP || errno == EXDEV || errno == EOPNOTSUPP) {
+    return false;
+  }
+  return std::unexpected(errno_error(ErrorCode::IoError, std::format("clonefile '{}'", dst.string())));
+#elif defined(__linux__)
+  int sfd = ::open(src.c_str(), O_RDONLY | O_CLOEXEC);
+  if (sfd < 0) {
+    return std::unexpected(errno_error(ErrorCode::IoError, std::format("open '{}'", src.string())));
+  }
+  int dfd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (dfd < 0) {
+    int err = errno;
+    ::close(sfd);
+    return std::unexpected(errno_error(ErrorCode::IoError, std::format("open '{}'", dst.string()), err));
+  }
+  const int rc = ::ioctl(dfd, FICLONE, sfd);
+  const int err = errno;
+  ::close(dfd);
+  ::close(sfd);
+  if (rc == 0) {
+    return true;
+  }
+  std::error_code ec;
+  fs::remove(dst, ec);
+  if (err == EOPNOTSUPP || err == EXDEV || err == EINVAL || err == ENOTTY || err == ENOSYS) {
+    return false;
+  }
+  return std::unexpected(errno_error(ErrorCode::IoError, "ioctl(FICLONE)", err));
+#else
+  (void)src;
+  (void)dst;
+  return false;
+#endif
+}
+
+export [[nodiscard]] inline Result<bool> clone_or_copy_file(
+    const fs::path& src, const fs::path& dst, std::optional<std::uint64_t> prefix_limit = std::nullopt) {
+  if (!prefix_limit.has_value()) {
+    auto cloned = clone_file_cow(src, dst);
+    if (!cloned) return std::unexpected(cloned.error());
+    if (*cloned) return true;
+  } else {
+    auto cloned = clone_file_cow(src, dst);
+    if (!cloned) return std::unexpected(cloned.error());
+    if (*cloned) {
+      auto df = RandomAccessFile::open(dst, FileOpenMode::ReadWriteExisting);
+      if (!df) return std::unexpected(df.error());
+      auto tr = df->truncate(*prefix_limit);
+      if (!tr) return std::unexpected(tr.error());
+      return true;
+    }
+  }
+
+  auto sf = RandomAccessFile::open(src, FileOpenMode::ReadOnly);
+  if (!sf) return std::unexpected(sf.error());
+  auto ssz = sf->size();
+  if (!ssz) return std::unexpected(ssz.error());
+  const std::uint64_t total = prefix_limit ? std::min(*prefix_limit, *ssz) : *ssz;
+
+  auto df = RandomAccessFile::open(dst, FileOpenMode::CreateTruncateReadWrite);
+  if (!df) return std::unexpected(df.error());
+
+  std::vector<std::byte> buf(1024 * 1024);
+  std::uint64_t off = 0;
+  while (off < total) {
+    const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), total - off));
+    auto r = sf->read_at(off, std::span<std::byte>(buf.data(), chunk));
+    if (!r) return std::unexpected(r.error());
+    auto w = df->write_at(off, std::span<const std::byte>(buf.data(), chunk));
+    if (!w) return std::unexpected(w.error());
+    off += chunk;
+  }
+  return false;
+}
+
+export [[nodiscard]] inline Result<std::vector<std::byte>> read_file_head(const fs::path& p, std::size_t max_bytes) {
+  auto f = RandomAccessFile::open(p, FileOpenMode::ReadOnly);
+  if (!f) return std::unexpected(f.error());
+  std::vector<std::byte> buf(max_bytes);
+  auto got = f->read_up_to_at(0, buf);
+  if (!got) return std::unexpected(got.error());
+  buf.resize(*got);
+  return buf;
+}
+
+export [[nodiscard]] inline Result<std::vector<std::byte>> read_entire_file(const fs::path& p) {
+  auto f = RandomAccessFile::open(p, FileOpenMode::ReadOnly);
+  if (!f) return std::unexpected(f.error());
+  auto sz = f->size();
+  if (!sz) return std::unexpected(sz.error());
+  std::vector<std::byte> buf(*sz);
+  if (*sz > 0) {
+    auto r = f->read_at(0, buf);
+    if (!r) return std::unexpected(r.error());
+  }
+  return buf;
+}
+
+#if !defined(_WIN32)
+inline std::string lookup_uname(uid_t uid) {
+  static std::mutex mu;
+  static std::unordered_map<std::uint32_t, std::string> cache;
+  std::lock_guard lk(mu);
+  if (auto it = cache.find(static_cast<std::uint32_t>(uid)); it != cache.end()) {
+    return it->second;
+  }
+  std::string name;
+  std::vector<char> buf(4096);
+  struct passwd pwd{};
+  struct passwd* res = nullptr;
+  if (::getpwuid_r(uid, &pwd, buf.data(), buf.size(), &res) == 0 && res && res->pw_name) {
+    name = res->pw_name;
+  }
+  cache.emplace(static_cast<std::uint32_t>(uid), name);
+  return name;
+}
+
+inline std::string lookup_gname(gid_t gid) {
+  static std::mutex mu;
+  static std::unordered_map<std::uint32_t, std::string> cache;
+  std::lock_guard lk(mu);
+  if (auto it = cache.find(static_cast<std::uint32_t>(gid)); it != cache.end()) {
+    return it->second;
+  }
+  std::string name;
+  std::vector<char> buf(4096);
+  struct group grp{};
+  struct group* res = nullptr;
+  if (::getgrgid_r(gid, &grp, buf.data(), buf.size(), &res) == 0 && res && res->gr_name) {
+    name = res->gr_name;
+  }
+  cache.emplace(static_cast<std::uint32_t>(gid), name);
+  return name;
+}
+
+inline std::optional<uid_t> lookup_uid(const std::string& name) {
+  if (name.empty()) return std::nullopt;
+  static std::mutex mu;
+  static std::unordered_map<std::string, std::optional<uid_t>> cache;
+  std::lock_guard lk(mu);
+  if (auto it = cache.find(name); it != cache.end()) {
+    return it->second;
+  }
+  std::optional<uid_t> out;
+  std::vector<char> buf(4096);
+  struct passwd pwd{};
+  struct passwd* res = nullptr;
+  if (::getpwnam_r(name.c_str(), &pwd, buf.data(), buf.size(), &res) == 0 && res) {
+    out = res->pw_uid;
+  }
+  cache.emplace(name, out);
+  return out;
+}
+
+inline std::optional<gid_t> lookup_gid(const std::string& name) {
+  if (name.empty()) return std::nullopt;
+  static std::mutex mu;
+  static std::unordered_map<std::string, std::optional<gid_t>> cache;
+  std::lock_guard lk(mu);
+  if (auto it = cache.find(name); it != cache.end()) {
+    return it->second;
+  }
+  std::optional<gid_t> out;
+  std::vector<char> buf(4096);
+  struct group grp{};
+  struct group* res = nullptr;
+  if (::getgrnam_r(name.c_str(), &grp, buf.data(), buf.size(), &res) == 0 && res) {
+    out = res->gr_gid;
+  }
+  cache.emplace(name, out);
+  return out;
+}
+#endif
+
+export [[nodiscard]] inline Result<NativeMetadata> read_native_metadata(
+    const fs::path& p, bool capture_xattrs = true) {
+  NativeMetadata meta;
+#if defined(_WIN32)
+  WIN32_FILE_ATTRIBUTE_DATA fad{};
+  if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) {
+    return std::unexpected(win32_error(ErrorCode::IoError, std::format("GetFileAttributesExW '{}'", p.string())));
+  }
+  meta.has_win_attrs = true;
+  meta.win_attrs = fad.dwFileAttributes;
+
+  auto filetime_to_ns = [](FILETIME ft) -> std::int64_t {
+    ULARGE_INTEGER uli;
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    constexpr std::uint64_t kEpochDiff100ns = 116444736000000000ULL;
+    if (uli.QuadPart < kEpochDiff100ns) return 0;
+    return static_cast<std::int64_t>((uli.QuadPart - kEpochDiff100ns) * 100ULL);
+  };
+  meta.mtime_ns = filetime_to_ns(fad.ftLastWriteTime);
+  meta.btime_ns = filetime_to_ns(fad.ftCreationTime);
+
+  if (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+    std::error_code ec;
+    if (fs::is_symlink(p, ec)) {
+      meta.kind = EntryKind::Symlink;
+      auto target = fs::read_symlink(p, ec);
+      if (ec) return fail(ErrorCode::IoError, std::format("read_symlink '{}': {}", p.string(), ec.message()));
+      meta.symlink_target = target.generic_string();
+      return meta;
+    }
+  }
+  if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+    meta.kind = EntryKind::Directory;
+    meta.size = 0;
+  } else {
+    meta.kind = EntryKind::Regular;
+    meta.size = (static_cast<std::uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+  }
+  (void)capture_xattrs;
+  return meta;
+#else
+  struct stat st{};
+  if (::lstat(p.c_str(), &st) != 0) {
+    return std::unexpected(errno_error(ErrorCode::IoError, std::format("lstat '{}'", p.string())));
+  }
+
+  if (S_ISREG(st.st_mode)) {
+    meta.kind = EntryKind::Regular;
+    meta.size = static_cast<std::uint64_t>(st.st_size);
+  } else if (S_ISDIR(st.st_mode)) {
+    meta.kind = EntryKind::Directory;
+    meta.size = 0;
+  } else if (S_ISLNK(st.st_mode)) {
+    meta.kind = EntryKind::Symlink;
+    meta.size = 0;
+    std::error_code ec;
+    auto target = fs::read_symlink(p, ec);
+    if (ec) {
+      return fail(ErrorCode::IoError, std::format("read_symlink '{}': {}", p.string(), ec.message()));
+    }
+    meta.symlink_target = target.generic_string();
+  } else {
+    return fail(ErrorCode::Unsupported, std::format("Unsupported special file type '{}'", p.string()));
+  }
+
+  meta.has_posix = true;
+  meta.posix_mode = static_cast<std::uint32_t>(st.st_mode & 07777);
+  meta.uid = static_cast<std::uint32_t>(st.st_uid);
+  meta.gid = static_cast<std::uint32_t>(st.st_gid);
+  meta.uname = lookup_uname(st.st_uid);
+  meta.gname = lookup_gname(st.st_gid);
+  meta.dev = static_cast<std::uint64_t>(st.st_dev);
+  meta.ino = static_cast<std::uint64_t>(st.st_ino);
+  meta.nlink = static_cast<std::uint64_t>(st.st_nlink);
+
+#  if defined(__APPLE__)
+  meta.mtime_ns = static_cast<std::int64_t>(st.st_mtimespec.tv_sec) * 1'000'000'000LL +
+                  static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
+  meta.btime_ns = static_cast<std::int64_t>(st.st_birthtimespec.tv_sec) * 1'000'000'000LL +
+                  static_cast<std::int64_t>(st.st_birthtimespec.tv_nsec);
+  meta.has_bsd_flags = true;
+  meta.bsd_flags = static_cast<std::uint32_t>(st.st_flags);
+#  else
+  meta.mtime_ns = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000LL +
+                  static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+  meta.btime_ns = meta.mtime_ns;
+#  endif
+
+  if (capture_xattrs) {
+#  if defined(__APPLE__)
+    const ssize_t list_sz = ::listxattr(p.c_str(), nullptr, 0, XATTR_NOFOLLOW);
+    if (list_sz > 0) {
+      std::vector<char> names(static_cast<std::size_t>(list_sz));
+      const ssize_t got = ::listxattr(p.c_str(), names.data(), names.size(), XATTR_NOFOLLOW);
+      if (got > 0) {
+        std::size_t pos = 0;
+        while (pos < static_cast<std::size_t>(got)) {
+          std::string_view name(names.data() + pos);
+          pos += name.size() + 1;
+          if (name.empty()) continue;
+          // Skip transient provenance xattr on macOS which cannot always be re-applied cleanly
+          if (name == "com.apple.provenance") continue;
+          const ssize_t val_sz = ::getxattr(p.c_str(), name.data(), nullptr, 0, 0, XATTR_NOFOLLOW);
+          if (val_sz >= 0) {
+            std::vector<std::byte> val(static_cast<std::size_t>(val_sz));
+            const ssize_t vgot = ::getxattr(p.c_str(), name.data(), val.data(), val.size(), 0, XATTR_NOFOLLOW);
+            if (vgot >= 0) {
+              val.resize(static_cast<std::size_t>(vgot));
+              meta.xattrs.emplace_back(std::string(name), std::move(val));
+            }
+          }
+        }
+      }
+    }
+#  elif defined(__linux__)
+    const ssize_t list_sz = ::llistxattr(p.c_str(), nullptr, 0);
+    if (list_sz > 0) {
+      std::vector<char> names(static_cast<std::size_t>(list_sz));
+      const ssize_t got = ::llistxattr(p.c_str(), names.data(), names.size());
+      if (got > 0) {
+        std::size_t pos = 0;
+        while (pos < static_cast<std::size_t>(got)) {
+          std::string_view name(names.data() + pos);
+          pos += name.size() + 1;
+          if (name.empty()) continue;
+          const ssize_t val_sz = ::lgetxattr(p.c_str(), name.data(), nullptr, 0);
+          if (val_sz >= 0) {
+            std::vector<std::byte> val(static_cast<std::size_t>(val_sz));
+            const ssize_t vgot = ::lgetxattr(p.c_str(), name.data(), val.data(), val.size());
+            if (vgot >= 0) {
+              val.resize(static_cast<std::size_t>(vgot));
+              meta.xattrs.emplace_back(std::string(name), std::move(val));
+            }
+          }
+        }
+      }
+    }
+#  endif
+  }
+  return meta;
+#endif
+}
+
+inline bool looks_executable_hint(const fs::path& p, std::span<const std::byte> head) {
+  if (head.size() >= 2 && static_cast<char>(head[0]) == '#' && static_cast<char>(head[1]) == '!') {
+    return true;
+  }
+  if (head.size() >= 4) {
+    const auto b0 = static_cast<std::uint8_t>(head[0]);
+    const auto b1 = static_cast<std::uint8_t>(head[1]);
+    const auto b2 = static_cast<std::uint8_t>(head[2]);
+    const auto b3 = static_cast<std::uint8_t>(head[3]);
+    if (b0 == 0x7F && b1 == 'E' && b2 == 'L' && b3 == 'F') return true;
+    const std::uint32_t le = static_cast<std::uint32_t>(b0) | (static_cast<std::uint32_t>(b1) << 8) |
+                             (static_cast<std::uint32_t>(b2) << 16) | (static_cast<std::uint32_t>(b3) << 24);
+    if (le == 0xFEEDFACEU || le == 0xFEEDFACFU || le == 0xCEFAEDFEU || le == 0xCFFAEDFEU ||
+        le == 0xBEBAFECAU || le == 0xCAFEBABEU) {
+      return true;
+    }
+  }
+  const std::string ext = to_ascii_lower(p.extension().string());
+  return ext == ".exe" || ext == ".bat" || ext == ".cmd" || ext == ".sh" || ext == ".ps1";
+}
+
+#if !defined(_WIN32)
+inline mode_t current_umask() {
+  static std::mutex mu;
+  std::lock_guard lk(mu);
+  const mode_t m = ::umask(0);
+  ::umask(m);
+  return m;
+}
+#endif
+
+export [[nodiscard]] inline Result<void> apply_native_metadata(
+    const fs::path& p,
+    const NativeMetadata& meta,
+    std::span<const std::byte> first_bytes_hint,
+    bool preserve_privileged_perms,
+    bool apply_xattrs) {
+#if defined(_WIN32)
+  if (meta.kind != EntryKind::Symlink) {
+    DWORD attrs = FILE_ATTRIBUTE_NORMAL;
+    if (meta.has_win_attrs) {
+      attrs = meta.win_attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
+                                FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE);
+      if (attrs == 0) attrs = FILE_ATTRIBUTE_NORMAL;
+    } else if (meta.has_posix) {
+      DWORD mapped = FILE_ATTRIBUTE_ARCHIVE;
+      if ((meta.posix_mode & 0200U) == 0 && meta.kind == EntryKind::Regular) {
+        mapped |= FILE_ATTRIBUTE_READONLY;
+      }
+      if (meta.has_bsd_flags && (meta.bsd_flags & 0x8000U) != 0) {
+        mapped |= FILE_ATTRIBUTE_HIDDEN;
+      }
+      attrs = mapped;
+    }
+    if (meta.kind == EntryKind::Directory) {
+      attrs &= ~FILE_ATTRIBUTE_READONLY;
+    }
+    SetFileAttributesW(p.c_str(), attrs);
+  }
+  if (meta.mtime_ns > 0 && meta.kind != EntryKind::Symlink) {
+    const DWORD flags = (meta.kind == EntryKind::Directory) ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
+    HANDLE h = CreateFileW(p.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, flags, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+      constexpr std::uint64_t kEpochDiff100ns = 116444736000000000ULL;
+      const std::uint64_t ticks = static_cast<std::uint64_t>(meta.mtime_ns / 100) + kEpochDiff100ns;
+      FILETIME ft{};
+      ft.dwLowDateTime = static_cast<DWORD>(ticks & 0xFFFFFFFFULL);
+      ft.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+      SetFileTime(h, nullptr, nullptr, &ft);
+      CloseHandle(h);
+    }
+  }
+  (void)first_bytes_hint;
+  (void)preserve_privileged_perms;
+  (void)apply_xattrs;
+  return {};
+#else
+  if (apply_xattrs && !meta.xattrs.empty()) {
+    for (const auto& [name, val] : meta.xattrs) {
+      if (name == "com.apple.provenance") continue;
+#  if defined(__APPLE__)
+      if (::setxattr(p.c_str(), name.c_str(), val.data(), val.size(), 0, XATTR_NOFOLLOW) != 0) {
+        if (errno != ENOTSUP && errno != EPERM) {
+          return std::unexpected(errno_error(ErrorCode::IoError,
+                                             std::format("setxattr '{}' on '{}'", name, p.string())));
+        }
+      }
+#  elif defined(__linux__)
+      if (::lsetxattr(p.c_str(), name.c_str(), val.data(), val.size(), 0) != 0) {
+        if (errno != ENOTSUP && errno != EPERM) {
+          return std::unexpected(errno_error(ErrorCode::IoError,
+                                             std::format("lsetxattr '{}' on '{}'", name, p.string())));
+        }
+      }
+#  endif
+    }
+  }
+
+  if (preserve_privileged_perms && meta.has_posix && ::geteuid() == 0) {
+    const uid_t target_uid = lookup_uid(meta.uname).value_or(static_cast<uid_t>(meta.uid));
+    const gid_t target_gid = lookup_gid(meta.gname).value_or(static_cast<gid_t>(meta.gid));
+    (void)::lchown(p.c_str(), target_uid, target_gid);
+  }
+
+  if (meta.kind != EntryKind::Symlink) {
+    mode_t mode = 0644;
+    if (meta.has_posix) {
+      mode = static_cast<mode_t>(meta.posix_mode);
+      if (!preserve_privileged_perms) {
+        mode &= static_cast<mode_t>(~06000U);
+      }
+    } else if (meta.has_win_attrs) {
+      if (meta.kind == EntryKind::Directory) {
+        mode = 0755;
+      } else {
+        mode = looks_executable_hint(p, first_bytes_hint) ? 0755 : 0644;
+        if ((meta.win_attrs & 0x01U) != 0) {
+          mode &= static_cast<mode_t>(~0222U);
+        }
+      }
+      mode &= static_cast<mode_t>(~current_umask());
+    } else {
+      mode = (meta.kind == EntryKind::Directory) ? 0755 : 0644;
+    }
+
+    if (::chmod(p.c_str(), mode) != 0) {
+      return std::unexpected(errno_error(ErrorCode::IoError, std::format("chmod '{}'", p.string())));
+    }
+  }
+
+#  if defined(__APPLE__)
+  if (meta.has_bsd_flags && meta.bsd_flags != 0) {
+    (void)::lchflags(p.c_str(), meta.bsd_flags);
+  }
+#  endif
+
+  if (meta.mtime_ns > 0) {
+    struct timespec times[2]{};
+    times[0].tv_sec = 0;
+    times[0].tv_nsec = UTIME_OMIT;
+    times[1].tv_sec = static_cast<time_t>(meta.mtime_ns / 1'000'000'000LL);
+    times[1].tv_nsec = static_cast<long>(meta.mtime_ns % 1'000'000'000LL);
+    if (times[1].tv_nsec < 0) {
+      times[1].tv_sec -= 1;
+      times[1].tv_nsec += 1'000'000'000LL;
+    }
+    if (::utimensat(AT_FDCWD, p.c_str(), times, AT_SYMLINK_NOFOLLOW) != 0) {
+      if (errno != ENOTSUP && errno != EPERM) {
+        return std::unexpected(errno_error(ErrorCode::IoError, std::format("utimensat '{}'", p.string())));
+      }
+    }
+  }
+  return {};
+#endif
+}
+
+export [[nodiscard]] inline Result<void> create_symlink_native(
+    const fs::path& target, const fs::path& link_path, bool target_is_dir = false) {
+#if defined(_WIN32)
+  DWORD flags = target_is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
+  flags |= SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+  if (!CreateSymbolicLinkW(link_path.c_str(), target.c_str(), flags)) {
+    return std::unexpected(win32_error(ErrorCode::IoError,
+                                       std::format("CreateSymbolicLinkW '{}'", link_path.string())));
+  }
+  return {};
+#else
+  (void)target_is_dir;
+  std::error_code ec;
+  fs::remove(link_path, ec);
+  if (::symlink(target.c_str(), link_path.c_str()) != 0) {
+    return std::unexpected(errno_error(ErrorCode::IoError, std::format("symlink '{}'", link_path.string())));
+  }
+  return {};
+#endif
+}
+
+export [[nodiscard]] inline Result<void> create_hardlink_native(
+    const fs::path& existing_target, const fs::path& new_link) {
+  std::error_code ec;
+  fs::remove(new_link, ec);
+  fs::create_hard_link(existing_target, new_link, ec);
+  if (ec) {
+    return fail(ErrorCode::IoError,
+                std::format("create_hard_link '{}' -> '{}': {}",
+                            new_link.string(), existing_target.string(), ec.message()));
+  }
+  return {};
+}
+
+export [[nodiscard]] inline TerminalInfo detect_terminal(bool stderr_stream = true) {
+  TerminalInfo info;
+#if defined(_WIN32)
+  const DWORD std_handle_id = stderr_stream ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE;
+  HANDLE h = GetStdHandle(std_handle_id);
+  DWORD mode = 0;
+  info.is_tty = (h != INVALID_HANDLE_VALUE && h != nullptr && GetConsoleMode(h, &mode) != 0);
+  if (info.is_tty) {
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    CONSOLE_SCREEN_BUFFER_INFO csbi{};
+    if (GetConsoleScreenBufferInfo(h, &csbi)) {
+      info.width = std::max(40, static_cast<int>(csbi.srWindow.Right - csbi.srWindow.Left + 1));
+    }
+  }
+  const char* no_color = std::getenv("NO_COLOR");
+  const char* term = std::getenv("TERM");
+  info.color_enabled = info.is_tty && (no_color == nullptr || no_color[0] == '\0') &&
+                       !(term && std::string_view(term) == "dumb");
+#else
+  const int fd = stderr_stream ? STDERR_FILENO : STDOUT_FILENO;
+  info.is_tty = (::isatty(fd) == 1);
+  const char* term = std::getenv("TERM");
+  const bool is_dumb = (term != nullptr && std::string_view(term) == "dumb");
+  if (info.is_tty && !is_dumb) {
+    struct winsize ws{};
+    if (::ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+      info.width = static_cast<int>(ws.ws_col);
+    }
+  }
+  const char* no_color = std::getenv("NO_COLOR");
+  info.color_enabled = info.is_tty && !is_dumb && (no_color == nullptr || no_color[0] == '\0');
+#endif
+  return info;
+}
+
+inline Result<std::string> read_hidden_line_tty() {
+#if defined(_WIN32)
+  HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+  DWORD old_mode = 0;
+  const bool is_console = (h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &old_mode) != 0);
+  if (is_console) {
+    SetConsoleMode(h, old_mode & ~ENABLE_ECHO_INPUT);
+  }
+  std::string line;
+  std::getline(std::cin, line);
+  if (is_console) {
+    SetConsoleMode(h, old_mode);
+    std::cerr << '\n';
+  }
+  if (!line.empty() && line.back() == '\r') line.pop_back();
+  return line;
+#else
+  int tty_fd = ::open("/dev/tty", O_RDWR);
+  bool close_tty = true;
+  if (tty_fd < 0) {
+    if (::isatty(STDIN_FILENO) != 1) {
+      return fail(ErrorCode::PasswordRequired,
+                  "Cannot prompt for password in non-interactive stdin (pass --password or NAX_PASSWORD)");
+    }
+    tty_fd = STDIN_FILENO;
+    close_tty = false;
+  }
+
+  struct termios old_t{};
+  bool restored = true;
+  if (::tcgetattr(tty_fd, &old_t) == 0) {
+    struct termios new_t = old_t;
+    new_t.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+    if (::tcsetattr(tty_fd, TCSANOW, &new_t) == 0) {
+      restored = false;
+    }
+  }
+
+  std::string line;
+  char ch = 0;
+  while (::read(tty_fd, &ch, 1) == 1) {
+    if (ch == '\n' || ch == '\r') break;
+    line.push_back(ch);
+  }
+
+  if (!restored) {
+    (void)::tcsetattr(tty_fd, TCSANOW, &old_t);
+  }
+  std::cerr << '\n';
+  if (close_tty) ::close(tty_fd);
+  return line;
+#endif
+}
+
+export [[nodiscard]] inline Result<std::string> prompt_password(
+    std::string_view prompt, bool confirm = false) {
+  if (const char* env_pw = std::getenv("NAX_PASSWORD"); env_pw != nullptr && env_pw[0] != '\0') {
+    return std::string(env_pw);
+  }
+#if defined(_WIN32)
+  if (_isatty(_fileno(stdin)) == 0 && _isatty(_fileno(stderr)) == 0) {
+    return fail(ErrorCode::PasswordRequired,
+                "Password required in non-interactive mode (pass --password or set NAX_PASSWORD)");
+  }
+#else
+  if (::isatty(STDIN_FILENO) != 1 && ::isatty(STDERR_FILENO) != 1) {
+    return fail(ErrorCode::PasswordRequired,
+                "Password required in non-interactive mode (pass --password or set NAX_PASSWORD)");
+  }
+#endif
+  std::cerr << prompt << std::flush;
+  auto first = read_hidden_line_tty();
+  if (!first) return std::unexpected(first.error());
+  if (!confirm) return *first;
+
+  std::cerr << "Confirm password: " << std::flush;
+  auto second = read_hidden_line_tty();
+  if (!second) return std::unexpected(second.error());
+  if (*first != *second) {
+    return fail(ErrorCode::InvalidArgument, "Passwords do not match");
+  }
+  return *first;
+}
+
+}  // namespace nax

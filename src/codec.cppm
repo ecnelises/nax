@@ -1,0 +1,94 @@
+module;
+
+#include <zstd.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <expected>
+#include <format>
+#include <span>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+export module nax.codec;
+
+import nax.core;
+
+namespace nax {
+
+export enum class CodecId : std::uint8_t {
+  Store = 0,
+  Zstd = 1,
+};
+
+export [[nodiscard]] constexpr std::string_view codec_name(CodecId id) noexcept {
+  switch (id) {
+    case CodecId::Store: return "store";
+    case CodecId::Zstd: return "zstd";
+  }
+  return "unknown";
+}
+
+export [[nodiscard]] inline Result<std::pair<CodecId, std::vector<std::byte>>> compress_page_payload(
+    CodecId requested,
+    int level,
+    std::span<const std::byte> raw) {
+  if (requested == CodecId::Store || raw.empty()) {
+    return std::pair<CodecId, std::vector<std::byte>>{
+        CodecId::Store, std::vector<std::byte>(raw.begin(), raw.end())};
+  }
+  if (requested != CodecId::Zstd) {
+    return fail(ErrorCode::CodecError, "Unsupported compression codec");
+  }
+
+  const std::size_t bound = ZSTD_compressBound(raw.size());
+  std::vector<std::byte> out(bound);
+  const std::size_t compressed_sz = ZSTD_compress(
+      out.data(), out.size(), raw.data(), raw.size(), level);
+  if (ZSTD_isError(compressed_sz)) {
+    return fail(ErrorCode::CodecError,
+                std::format("ZSTD_compress failed: {}", ZSTD_getErrorName(compressed_sz)));
+  }
+
+  if (compressed_sz >= raw.size()) {
+    return std::pair<CodecId, std::vector<std::byte>>{
+        CodecId::Store, std::vector<std::byte>(raw.begin(), raw.end())};
+  }
+  out.resize(compressed_sz);
+  return std::pair<CodecId, std::vector<std::byte>>{CodecId::Zstd, std::move(out)};
+}
+
+export [[nodiscard]] inline Result<std::vector<std::byte>> decompress_page_payload(
+    CodecId actual,
+    std::span<const std::byte> stored,
+    std::uint64_t expected_raw_size) {
+  if (actual == CodecId::Store) {
+    if (stored.size() != expected_raw_size) {
+      return fail(ErrorCode::CodecError,
+                  std::format("Store payload size mismatch: got {}, expected {}",
+                              stored.size(), expected_raw_size));
+    }
+    return std::vector<std::byte>(stored.begin(), stored.end());
+  }
+  if (actual != CodecId::Zstd) {
+    return fail(ErrorCode::CodecError, "Unsupported decompression codec");
+  }
+
+  std::vector<std::byte> out(static_cast<std::size_t>(expected_raw_size));
+  const std::size_t decompressed_sz = ZSTD_decompress(
+      out.data(), out.size(), stored.data(), stored.size());
+  if (ZSTD_isError(decompressed_sz)) {
+    return fail(ErrorCode::CodecError,
+                std::format("ZSTD_decompress failed: {}", ZSTD_getErrorName(decompressed_sz)));
+  }
+  if (decompressed_sz != expected_raw_size) {
+    return fail(ErrorCode::CodecError,
+                std::format("Decompressed size mismatch: got {}, expected {}",
+                            decompressed_sz, expected_raw_size));
+  }
+  return out;
+}
+
+}  // namespace nax

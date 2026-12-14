@@ -1,0 +1,51 @@
+# NAX 项目进度与路线图 (Roadmap)
+
+本文档记录 `nax` 项目的当前实现进度、核心已落地能力以及后续迭代的遗留规划。
+
+---
+
+## 已完成 (v0.1 Milestone)
+
+- **现代 C++23 纯模块工程体系**
+  - 基于 CMake 3.28+ `FILE_SET CXX_MODULES` 与 Ninja 构建，项目内部 **100% 使用命名模块（`.cppm`）**，零内部 `.h`/`.hpp` 头文件。
+  - 所有第三方 C 库（OpenSSL、Zstd、libarchive）及系统头均隔离在各模块的 Global Module Fragment 中。
+- **Group + Page + Trailing Index 二进制格式 (`v1.0`)**
+  - 160B `FileHeader` + 数据 Page 区 + Zstd/加密尾部 `ArchiveIndex` + 64B `FileFooter`。
+  - 未加密 `Store` 组 Page 按 `16 KiB` 对齐，压缩/加密 Page 按 `64 B` 对齐。
+  - 元数据采用可扩展的 TLV（Tag-Length-Value）编码 + 去重 `.strtab` 字符串表。
+- **智能文件分组（Magic + 信息熵采样）**
+  - 自动探测前 `4 KiB` 文件头魔数与 Shannon 信息熵：媒体/已压缩/高熵数据（`> 7.65 bits/byte`）自动归入 `.store`（不压缩）；ELF/Mach-O/PE 归入 `.binary`（Zstd-1）；源码/文本归入 `.text`（Zstd-9 固实分页）；其余归入 `.data`（Zstd-3）。
+  - 若某压缩后 Page 体积不降反增，自动降级为 `Store` 存储。
+- **全文件内容去重（Deduplication）与多核并行**
+  - 按 `SHA-256` 对常规文件进行归档内共享 Extent 去重；大文件按 `target_page_size` 切分，跨 CPU 多核并行压缩/加密/解压/校验。
+- **内置认证加密（AES-256-GCM + Argon2id）**
+  - 信封密钥机制（Random 256-bit Master Key + Argon2id KEK 包裹，支持 Scrypt 回退）。
+  - 每个 Page 绑定 `(UUID, GroupID, PageID, Codec, RawSize)` 作为 GCM AAD，防篡改、防块重排与防截断。
+  - 默认加密文件目录索引，支持 `--plaintext-index` 选项，以及 $O(1)$ 毫秒级 `nax passwd` 改密。
+- **APFS / Btrfs / XFS CoW 优化**
+  - macOS `clonefile(2)` 与 Linux `ioctl(FICLONE)`：用于 `append`/`rm`/`passwd` 的零额外物理空间原子克隆更新，以及解压阶段对重复大文件的 CoW 独立副本提取。
+- **现代安全性、路径规范化与跨平台元数据**
+  - 自然的路径规范化：单绝对路径自动锚定父目录，多绝对路径自动剥离最深公共父目录；支持 `-C`、`--keep-parents`、`--strip-components`、`-P` 与 `--git-ignore`。
+  - Anti-Tar-Bomb 智能解压目录防护 + 全量前置路径穿越（`..`）与符号链接逃逸校验。
+  - 跨平台权限双向映射（POSIX `mode/uid/gid/uname/gname`、macOS `st_flags` 与原生 `xattr` 收纳、Windows `READONLY/HIDDEN/SYSTEM/ARCHIVE` 与免提权符号链接），告别 macOS `._*` 垃圾文件。
+- **传统归档兼容 & 现代 CLI**
+  - 通过 `libarchive` 支持只读 `list` 与 `extract`（`.tar.gz`、`.tar.bz2`、`.tar.xz`、`.tar.zst`、`.zip`、`.7z` 等），并复用 Anti-Tar-Bomb 与路径安全校验。
+  - 支持 `c/compress`, `d/decompress`, `list (--long/--tree/--json)`, `append`, `rm`, `info`, `verify`, `compact`, `passwd`。
+  - Ninja 风格单行动态进度条，自动识别 `isatty`、`NO_COLOR`、`TERM=dumb` 与 Windows VT 模式。
+
+---
+
+## 遗留与后续迭代 (Backlog & Future Work)
+
+1. **增量目录备份与多代快照 (`nax backup` / `nax snapshot`)**
+   - 在现有 `ArchiveIndex` 尾部索引与内容去重基础上，支持记录多次快照（Snapshot Manifest），基于 `(mtime, size)` 快速跳过未变更文件并共享历史 Page Extent。
+2. **子文件区间 CoW 克隆 (`FICLONERANGE` / Windows ReFS)**
+   - 在 Linux Btrfs/XFS (`FICLONERANGE`) 与 Windows Dev Drive/ReFS (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`) 上，利用 `16 KiB` 对齐的 `.store` Page 实现超大未压缩媒体文件的零磁盘读写打包与提取。
+3. **可执行文件 BCJ 过滤器与小文件 Zstd 字典**
+   - 为 `.binary` 组增加 x86/ARM64 BCJ（Branch-Call-Jump）预处理提升压缩率；为 `.text` 组极小文件探索 Zstd 字典自动训练。
+4. **内容定义分块（FastCDC）**
+   - 对发生局部修改的超大文件（如虚拟机镜像、SQLite 数据库），通过 FastCDC 变长切块实现跨文件/跨快照的子文件级去重。
+5. **高级平台 ACL 扩展 TLV**
+   - 增加 Windows DACL/SDDL 安全描述符与 POSIX ACL (`posix1e`) 的可选 TLV Tag 持久化。
+6. **纯流式管道模式与 Shell 自动补全**
+   - 支持 `stdin`/`stdout` 流式输入输出（如配合 `ssh` 管道传输），以及 `nax completions zsh/bash/fish/pwsh` 生成。
