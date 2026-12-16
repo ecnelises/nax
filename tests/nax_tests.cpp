@@ -134,7 +134,7 @@ static bool test_multigroup_solid_and_multipage_roundtrip() {
 
   write_bytes_file(src / "empty.dat", {});
 
-  // 20 MiB compressible pattern file to force multi-page parallel split (with 2 MiB page size)
+  // 20 MiB compressible pattern file to force multi-page parallel split (with 128 KiB pages)
   std::vector<std::byte> big(20ULL * 1024 * 1024);
   for (std::size_t i = 0; i < big.size(); ++i) {
     big[i] = static_cast<std::byte>((i / 64 + (i % 13)) & 0xFF);
@@ -143,7 +143,8 @@ static bool test_multigroup_solid_and_multipage_roundtrip() {
 
   const fs::path nax_file = tmp.dir / "bundle.nax";
   CreateOptions copts;
-  copts.page_size_override = 2U * 1024U * 1024U;
+  copts.threads = 4;
+  copts.page_size_override = 128U * 1024U;
   copts.quiet = true;
   std::vector<fs::path> inputs{src};
   auto cres = create_archive(nax_file, inputs, copts);
@@ -152,7 +153,7 @@ static bool test_multigroup_solid_and_multipage_roundtrip() {
 
   auto vres = verify_archive(nax_file, std::nullopt, 0, true);
   CHECK(vres.has_value());
-  CHECK(vres->pages_verified >= 10);
+  CHECK(vres->pages_verified >= 160);
 
   const fs::path out = tmp.dir / "out";
   ExtractOptions eopts;
@@ -536,6 +537,7 @@ static bool test_encryption_tamper_and_rekey() {
   return true;
 }
 
+template <bool encrypted>
 static bool test_transactional_append_rm_compact() {
   TempDirGuard tmp("tx");
   const fs::path src = tmp.dir / "proj";
@@ -546,6 +548,8 @@ static bool test_transactional_append_rm_compact() {
 
   const fs::path nax_file = tmp.dir / "tx.nax";
   CreateOptions copts;
+  copts.encrypt = encrypted;
+  if (encrypted) copts.password = "compact-test";
   copts.page_size_override = 64 * 1024;
   copts.quiet = true;
   std::vector<fs::path> inputs{src};
@@ -565,18 +569,19 @@ static bool test_transactional_append_rm_compact() {
 
   // Remove proj/drop.bin
   std::vector<std::string> rm_pats{"proj/drop.bin"};
-  auto rres = remove_entries(nax_file, rm_pats, std::nullopt);
+  auto rres = remove_entries(nax_file, rm_pats, copts.password);
   CHECK(rres.has_value() && *rres == 1);
 
   const std::uint64_t size_before_compact = fs::file_size(nax_file);
-  auto cres = compact_archive(nax_file, std::nullopt, true);
+  auto cres = compact_archive(nax_file, copts.password, true);
   CHECK(cres.has_value());
   CHECK(cres->dead_bytes == 0);
   CHECK(fs::file_size(nax_file) < size_before_compact);
-  CHECK(verify_archive(nax_file, std::nullopt, 0, true).has_value());
+  CHECK(verify_archive(nax_file, copts.password, 0, true).has_value());
 
   const fs::path out = tmp.dir / "out";
   ExtractOptions eopts;
+  eopts.password = copts.password;
   eopts.dest_dir = out;
   eopts.quiet = true;
   CHECK(extract_archive(nax_file, eopts).has_value());
@@ -634,7 +639,7 @@ int main() {
     const char* name;
     bool (*fn)();
   };
-  const std::array<TestCase, 10> cases{{
+  const std::array<TestCase, 11> cases{{
       {"classifier_and_entropy", test_classifier_and_entropy},
       {"multigroup_solid_and_multipage_roundtrip", test_multigroup_solid_and_multipage_roundtrip},
       {"dedup_and_cow_extraction", test_dedup_and_cow_extraction},
@@ -643,7 +648,8 @@ int main() {
       {"anti_tar_bomb_extraction", test_anti_tar_bomb_extraction},
       {"path_traversal_and_symlink_escape", test_path_traversal_and_symlink_escape},
       {"encryption_tamper_and_rekey", test_encryption_tamper_and_rekey},
-      {"transactional_append_rm_compact", test_transactional_append_rm_compact},
+      {"transactional_append_rm_compact", test_transactional_append_rm_compact<false>},
+      {"encrypted_append_rm_compact", test_transactional_append_rm_compact<true>},
       {"legacy_tar_gz_and_bz2_extraction", test_legacy_tar_gz_and_bz2_extraction},
   }};
 

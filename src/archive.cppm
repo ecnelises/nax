@@ -549,11 +549,11 @@ class PagePipelineWriter {
         archive_uuid_(archive_uuid),
         master_key_(master_key),
         encrypt_data_(encrypt_data),
-        pool_(threads == 0 ? std::max<std::size_t>(1, std::thread::hardware_concurrency()) : threads),
         next_page_id_(next_page_id),
         groups_(std::move(initial_groups)),
         pages_(std::move(initial_pages)),
-        progress_(progress) {}
+        progress_(progress),
+        pool_(threads == 0 ? std::max<std::size_t>(1, std::thread::hardware_concurrency()) : threads) {}
 
   std::uint32_t ensure_group(
       GroupCategory cat, std::int16_t level_override, std::uint32_t page_size_override) {
@@ -675,6 +675,8 @@ class PagePipelineWriter {
     return exts;
   }
 
+  void wait_for_writes() { pool_.wait_all(); }
+
   Result<void> finish_all_pages() {
     for (auto& [gid, _] : active_pages_) {
       if (auto r = flush_active_page(gid); !r) return std::unexpected(r.error());
@@ -714,8 +716,13 @@ class PagePipelineWriter {
 
   void submit_page(std::uint32_t page_id, std::uint32_t group_id, std::vector<std::byte> raw) {
     const GroupRecord grp = groups_.at(group_id);
-    const std::size_t slot_idx = pages_.size();
-    pages_.push_back(PageRecord{});
+    std::size_t slot_idx;
+    {
+      // Reallocation must not race with workers publishing completed records.
+      std::lock_guard lk(pages_mu_);
+      slot_idx = pages_.size();
+      pages_.emplace_back();
+    }
 
     pool_.submit([this, page_id, group_id, grp, slot_idx, raw = std::move(raw)]() mutable -> Result<void> {
       const Sha256Digest raw_sum = sha256(raw);
@@ -779,7 +786,6 @@ class PagePipelineWriter {
   std::array<std::byte, 16> archive_uuid_;
   std::optional<Key256> master_key_;
   bool encrypt_data_;
-  BoundedThreadPool pool_;
   std::uint32_t next_page_id_;
   std::vector<GroupRecord> groups_;
   std::vector<PageRecord> pages_;
@@ -787,6 +793,8 @@ class PagePipelineWriter {
   std::unordered_map<GroupCategory, std::uint32_t> group_by_cat_;
   std::unordered_map<std::uint32_t, ActivePage> active_pages_;
   ProgressTracker* progress_ = nullptr;
+  // Join workers before destroying any state used by their tasks.
+  BoundedThreadPool pool_;
 };
 
 export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
@@ -889,6 +897,7 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
         if (e.raw_size > 0) {
           auto hr = read_file_head(item.disk_path, 4096);
           if (!hr) {
+            writer.wait_for_writes();
             cleanup_tmp();
             return std::unexpected(hr.error());
           }
@@ -901,6 +910,7 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
           item.disk_path, e.path, e.raw_size, gid, opts.deduplicate, dedup_map, e.content_sha256);
       if (!exts) {
         progress.finish();
+        writer.wait_for_writes();
         cleanup_tmp();
         return std::unexpected(exts.error());
       }
@@ -1559,6 +1569,7 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> append_archive(
           auto hr = read_file_head(item.disk_path, 4096);
           if (!hr) {
             progress.finish();
+            writer.wait_for_writes();
             cleanup_tmp();
             return std::unexpected(hr.error());
           }
@@ -1571,6 +1582,7 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> append_archive(
           item.disk_path, e.path, e.raw_size, gid, opts.deduplicate, dedup_map, e.content_sha256);
       if (!exts) {
         progress.finish();
+        writer.wait_for_writes();
         cleanup_tmp();
         return std::unexpected(exts.error());
       }
@@ -1720,7 +1732,6 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> compact_archive(
   new_idx.groups = h->index.groups;
   new_idx.entries = std::move(h->index.entries);
 
-  std::unordered_map<std::uint32_t, std::uint32_t> pid_remap;
   std::uint64_t write_cursor = FILE_HEADER_SIZE;
   std::uint64_t total_live_stored = 0;
   for (const auto& p : h->index.pages) {
@@ -1732,10 +1743,7 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> compact_archive(
 
   std::vector<std::byte> buf;
   for (const auto& p : h->index.pages) {
-    if (!referenced.contains(p.page_id)) continue;
-    const std::uint32_t new_pid = static_cast<std::uint32_t>(new_idx.pages.size());
-    pid_remap.emplace(p.page_id, new_pid);
-
+    if (!referenced.erase(p.page_id)) continue;
     buf.resize(static_cast<std::size_t>(p.stored_size));
     if (!buf.empty()) {
       if (auto r = h->file.read_at(p.file_offset, buf); !r) {
@@ -1759,16 +1767,16 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> compact_archive(
     write_cursor = new_off + buf.size();
 
     PageRecord np = p;
-    np.page_id = new_pid;
+    // The page ID is authenticated by AES-GCM. Only the physical offset changes.
     np.file_offset = new_off;
     new_idx.pages.push_back(np);
     progress.advance(p.stored_size, 1, std::format("page {}", p.page_id));
   }
 
-  for (auto& e : new_idx.entries) {
-    for (auto& ex : e.extents) {
-      ex.page_id = pid_remap.at(ex.page_id);
-    }
+  if (!referenced.empty()) {
+    progress.finish();
+    cleanup_tmp();
+    return fail(ErrorCode::FormatError, "Entry references a missing page during compaction");
   }
 
   const std::uint64_t idx_offset = align_up(write_cursor, COMPRESSED_PAGE_ALIGNMENT);
