@@ -1,0 +1,13 @@
+module;
+#include <string_view>
+
+export module nax.completion;
+
+export namespace nax {
+inline std::string_view completion_script(std::string_view shell) {
+  if (shell == "bash") return R"NAX(@NAX_BASH@)NAX";
+  if (shell == "zsh") return R"NAX(@NAX_ZSH@)NAX";
+  if (shell == "fish") return R"NAX(@NAX_FISH@)NAX";
+  return {};
+}
+}

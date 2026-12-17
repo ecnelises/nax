@@ -56,6 +56,21 @@ namespace nax {
 
 namespace fs = std::filesystem;
 
+// Both names are on the same volume. The staging guard removes any leftover link.
+export inline std::error_code publish_exclusive(const fs::path& staged, const fs::path& dest) {
+#if defined(_WIN32)
+  if (MoveFileW(staged.c_str(), dest.c_str())) return {};
+  return {static_cast<int>(GetLastError()), std::system_category()};
+#elif defined(__APPLE__)
+  if (::renamex_np(staged.c_str(), dest.c_str(), RENAME_EXCL) == 0) return {};
+  return {errno, std::generic_category()};
+#else
+  std::error_code ec;
+  fs::create_hard_link(staged, dest, ec);
+  return ec;
+#endif
+}
+
 export enum class EntryKind : std::uint8_t {
   Regular = 0,
   Directory = 1,

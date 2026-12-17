@@ -1,0 +1,44 @@
+#compdef nax
+_nax() {
+    local -a commands opts pack
+    commands=('c:Create archive' 'd:Extract files' 'l:List contents' 't:Verify archive'
+              'a:Append files' 'rm:Remove entries' 'info:Inspect archive' 'compact:Reclaim space'
+              'passwd:Change password' 'completion:Generate shell completion')
+    if (( CURRENT == 2 )); then
+        _describe command commands
+        return
+    fi
+    opts=(--help --help-all --password --no-input)
+    pack=(--level --threads --chdir --git-ignore --quiet --no-smart-group --no-dedup
+          --no-xattrs --keep-parents --strip-components --absolute-paths --page-size)
+    case $words[CURRENT-1] in
+        -C|--chdir) _files -/; return ;;
+        -o|--out|--output) case $words[2] in d|x|extract|decompress) _files -/ ;; *) _files ;; esac; return ;;
+        -l|--level) compadd -- {0..22}; return ;;
+    esac
+    local kind=nax
+    case $words[2] in
+        completion) compadd bash zsh fish; return ;;
+        c|create|compress) opts+=($pack --output --force --force-format --encrypt --plaintext-index); kind=file ;;
+        a|append) opts+=($pack); (( CURRENT > 3 )) && kind=file ;;
+        d|x|extract|decompress) opts+=(--chdir --threads --quiet --no-xattrs --no-smart-dir --preserve-permissions --absolute-paths); kind=archive ;;
+        l|ls|list) opts+=(--tree --long --json); kind=archive ;;
+        t|test|verify) opts+=(--threads --quiet) ;;
+        passwd|rekey) opts+=(--new-password --quiet) ;;
+        *) opts+=(--quiet) ;;
+    esac
+    if [[ $PREFIX == -* ]]; then
+        compadd -- $opts
+    else
+        case $kind in
+            nax) _files -g '*.nax' ;;
+            archive) _files -g '*.(nax|tar|tar.*|tgz|tbz2|txz|tzst|zip|7z)' ;;
+            file) _files ;;
+        esac
+    fi
+}
+if [[ $ZSH_EVAL_CONTEXT == *:loadautofunc* || $funcstack[1] == _nax ]]; then
+    _nax "$@"
+else
+    compdef _nax nax
+fi

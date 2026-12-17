@@ -55,10 +55,11 @@ ctest --test-dir build/linux-clang --output-on-failure
 export PATH="$PWD/build/default:$PATH"
 
 # Create a smart-grouped .nax archive (natural path normalization, respect .gitignore)
-nax c project.nax /abs/path/to/myproj --git-ignore
+nax c project/                         # creates ./project.nax
+nax c /abs/path/to/myproj --git-ignore -o project -f
 
 # Create an encrypted archive (AES-256-GCM + Argon2id)
-nax c secret.nax ./docs ./src -e
+nax c ./docs ./src -o secret -e
 
 # Inspect archive structure, groups, deduplication, and fragmentation
 nax info project.nax
@@ -69,9 +70,10 @@ nax list legacy.tar.bz2 --long
 
 # Extract .nax or legacy (.tar.gz, .tar.bz2, .tar.xz, .zip, .7z) archives
 nax verify project.nax
-nax d project.nax -o ./output
-nax d project.nax myproj/README.md -o ./selected
-nax d legacy.tar.gz -o ./output
+nax d project.nax -C ./output
+nax d project.nax myproj/README.md -C ./selected
+nax d project.nax myproj/docs/ 'myproj/src/*.cpp' -C ./selected
+nax d legacy.tar.gz -C ./output
 
 # Update the archive and rotate an encrypted archive password
 nax append project.nax README.md
@@ -79,6 +81,26 @@ nax rm project.nax "myproj/build/*"
 nax compact project.nax
 nax verify secret.nax
 nax passwd secret.nax
+```
+
+Run `nax --help`, `nax c --help` or `nax c --help-all` for progressively more detail.
+
+- A single input uses its basename plus `.nax` in the current directory, including any original extension. For `.`, the basename comes from the input directory. Creation with `-C` changes the input base only.
+- For multiple inputs use `-o`. The old `nax c backup.nax a b` syntax still works when the first argument ends in `.nax`. Use `nax c backup.nax a -o bundle` to include the archive itself. An extensionless first argument is now an input.
+- Explicit output names gain `.nax` if needed. Legacy archive suffixes are rejected. Use `--force-format` with `-o` to keep an exact filename. Creation always requires `-f` to replace an existing regular file, including with an explicit output. Combine flags such as `-ef` to encrypt and replace.
+- Use `nax l archive.nax` to find paths. Extraction accepts files, directory prefixes and quoted globs, preserving their paths under the current directory or `-C dir` (also `-o dir`). If nothing matches, the command fails. Extraction can replace existing files, so use an empty destination for a restore.
+
+### Shell completion
+
+`cmake --install build/default --prefix <prefix>` installs the executable and Bash, Zsh and Fish completion files. Alternatively, with `nax` on PATH, load one script in your shell startup file.
+
+```sh
+# Bash
+eval "$(nax completion bash)"
+# Zsh, after compinit
+eval "$(nax completion zsh)"
+# Fish
+nax completion fish | source
 ```
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for current implementation status and future milestones.

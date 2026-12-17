@@ -37,6 +37,8 @@
 - **传统归档兼容 & 现代 CLI**
   - 通过 `libarchive` 支持只读 `list` 与 `extract`（`.tar.gz`、`.tar.bz2`、`.tar.xz`、`.tar.zst`、`.zip`、`.7z` 等），并复用 Anti-Tar-Bomb 与路径安全校验。
   - 支持 `c/compress`, `d/decompress`, `list (--long/--tree/--json)`, `append`, `rm`, `info`, `verify`, `compact`, `passwd`。
+  - 单输入自动命名，多输入用 `-o` 指定输出，兼容首参数为 `.nax` 的旧写法。创建默认拒绝覆盖，`-f` 可替换普通文件。
+  - 按子命令分层帮助、按包内路径筛选解压，以及 `nax completion bash|zsh|fish` 和 CMake 安装补全脚本。
   - Ninja 风格单行动态进度条，自动识别 `isatty`、`NO_COLOR`、`TERM=dumb` 与 Windows VT 模式。
 
 ---
@@ -53,5 +55,5 @@
    - 对发生局部修改的超大文件（如虚拟机镜像、SQLite 数据库），通过 FastCDC 变长切块实现跨文件/跨快照的子文件级去重。
 5. **高级平台 ACL 扩展 TLV**
    - 增加 Windows DACL/SDDL 安全描述符与 POSIX ACL (`posix1e`) 的可选 TLV Tag 持久化。
-6. **纯流式管道模式与 Shell 自动补全**
-   - 支持 `stdin`/`stdout` 流式输入输出（如配合 `ssh` 管道传输），以及 `nax completions zsh/bash/fish/pwsh` 生成。
+6. **纯流式管道模式与 PowerShell 补全**
+   - 支持 `stdin`/`stdout` 流式输入输出（如配合 `ssh` 管道传输），以及 `nax completion pwsh` 生成。

@@ -256,7 +256,12 @@ export [[nodiscard]] inline Result<std::vector<ResolvedInput>> resolve_input_tar
   if (ec) {
     return fail(ErrorCode::IoError, std::format("Failed to resolve base directory: {}", ec.message()));
   }
-  base_dir = base_dir.lexically_normal();
+  auto normalize = [](fs::path path) {
+    path = path.lexically_normal();
+    if (!path.has_filename() && path != path.root_path()) path = path.parent_path();
+    return path;
+  };
+  base_dir = normalize(base_dir);
 
   std::vector<fs::path> abs_inputs;
   abs_inputs.reserve(inputs.size());
@@ -265,19 +270,14 @@ export [[nodiscard]] inline Result<std::vector<ResolvedInput>> resolve_input_tar
   for (const auto& raw : inputs) {
     if (raw.is_absolute()) {
       any_abs_or_escape = true;
-      abs_inputs.push_back(raw.lexically_normal());
+      abs_inputs.push_back(normalize(raw));
     } else {
       const fs::path norm_rel = raw.lexically_normal();
       const std::string rel_str = norm_rel.generic_string();
       if (rel_str == ".." || rel_str.starts_with("../")) {
         any_abs_or_escape = true;
       }
-      fs::path full = (base_dir / norm_rel).lexically_normal();
-      // Remove trailing slash from "dir/" so parent_path() points to parent, not "dir"
-      if (full.filename().empty() && full.has_parent_path() && full != full.root_path()) {
-        full = full.parent_path();
-      }
-      abs_inputs.push_back(std::move(full));
+      abs_inputs.push_back(normalize(base_dir / norm_rel));
     }
   }
 

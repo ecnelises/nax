@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -33,6 +34,7 @@ import nax.format;
 import nax.classifier;
 import nax.archive;
 import nax.legacy;
+import nax.cli;
 
 namespace fs = std::filesystem;
 using namespace nax;
@@ -692,6 +694,7 @@ static bool test_roundtrip_matrix() {
     CreateOptions c;
     c.quiet = true;
     c.page_size_override = 4096;
+    c.overwrite = mode > 0;
     c.level_override = std::array{-1, 0, 1, 9}[mode % 4];
     c.deduplicate = (mode & 1) == 0;
     c.smart_group = (mode & 2) == 0;
@@ -868,6 +871,10 @@ static bool test_input_conflicts() {
   CHECK(create_archive(archive, std::array{first}, c));
   auto original = read_entire_file(archive);
   CHECK(original);
+  CHECK(!create_archive(archive, std::array{second}, c));
+  CHECK(publish_exclusive(second, archive));
+  CHECK(fs::exists(second));
+  c.overwrite = true;
   CHECK(!create_archive(archive, std::array{archive}, c));
 #if !defined(_WIN32)
   fs::create_symlink("../outside", tmp.dir / "escape");
@@ -952,13 +959,74 @@ static bool test_hardlink_updates() {
   return true;
 }
 
+static bool test_cli() {
+  TempDirGuard tmp("cli");
+  struct RestoreDirectory {
+    fs::path original = fs::current_path();
+    ~RestoreDirectory() { fs::current_path(original); }
+  } restore;
+  fs::current_path(tmp.dir);
+  std::string output, error;
+  auto run = [&](std::vector<std::string> args) {
+    std::vector<char*> argv;
+    for (auto& arg : args) argv.push_back(arg.data());
+    std::ostringstream out, err;
+    auto* prev_out = std::cout.rdbuf(out.rdbuf());
+    auto* prev_err = std::cerr.rdbuf(err.rdbuf());
+    int rc = run_cli(static_cast<int>(argv.size()), argv.data());
+    std::cout.rdbuf(prev_out);
+    std::cerr.rdbuf(prev_err);
+    output = out.str();
+    error = err.str();
+    return rc;
+  };
+  CHECK(run({"nax", "--help"}) == 0 && !output.contains("--no-smart-group"));
+  CHECK(run({"nax", "create", "--help"}) == 0 && output.contains("--force") && !output.contains("--tree"));
+  CHECK(run({"nax", "c", "--help-all"}) == 0 && output.contains("--no-smart-group"));
+  CHECK(run({"nax", "d", "--help"}) == 0 && output.contains("src/main.cpp") && !output.contains("--encrypt"));
+  for (auto shell : {"bash", "zsh", "fish"})
+    CHECK(run({"nax", "completion", shell}) == 0 && output.contains("nax"));
+  CHECK(run({"nax", "completion", "unknown"}) != 0);
+  write_text_file("src/main.cpp", "code");
+  write_text_file("src/other.txt", "other");
+  write_text_file("a.txt", "hello");
+  CHECK(run({"nax", "c", "missing", "src"}) != 0 && error.contains("missing") && !error.contains("-o"));
+  CHECK(run({"nax", "c", "a.txt", "src"}) != 0 && error.contains("-o"));
+  CHECK(run({"nax", "c", "src/"}) == 0 && fs::exists("src.nax"));
+  CHECK(run({"nax", "c", "src/"}) != 0 && error.contains("-f"));
+  CHECK(run({"nax", "c", "a.txt", "-o", "src"}) != 0);
+  CHECK(run({"nax", "c", "-fq", "src/"}) == 0 && output.empty());
+  CHECK(run({"nax", "c", "a.txt"}) == 0 && fs::exists("a.txt.nax"));
+  CHECK(run({"nax", "c", "src", "a.txt", "-o", "pkg.v2"}) == 0 && fs::exists("pkg.v2.nax"));
+  CHECK(run({"nax", "c", "-o", "pkg.v2.nax", "src", "--force"}) == 0);
+  CHECK(run({"nax", "c", "old.nax", "src", "a.txt"}) == 0);
+  CHECK(run({"nax", "c", "old.nax", "a.txt", "-o", "bundle"}) == 0);
+  CHECK(run({"nax", "c", "old.nax", "-o", "old", "-f"}) != 0);
+  CHECK(run({"nax", "c", "src", "-o", "bad.zip"}) != 0);
+  CHECK(run({"nax", "c", "src", "-o", "exact", "--force-format"}) == 0 && fs::exists("exact"));
+  CHECK(run({"nax", "c", "src", "-ef", "--password", "test"}) == 0);
+  CHECK(run({"nax", "t", "src.nax", "--password", "test"}) == 0);
+  CHECK(run({"nax", "c", "-C", "src/", ".", "-f"}) == 0);
+  CHECK(run({"nax", "d", "old.nax", "src/main.cpp", "-C", "one"}) == 0);
+  CHECK(fs::exists("one/src/main.cpp") && !fs::exists("one/src/other.txt") && !fs::exists("one/a.txt"));
+  CHECK(run({"nax", "d", "old.nax", "src/*.txt", "a.txt", "-o", "two"}) == 0);
+  CHECK(fs::exists("two/src/other.txt") && fs::exists("two/a.txt") && !fs::exists("two/src/main.cpp"));
+  CHECK(run({"nax", "d", "old.nax", "missing"}) != 0 && error.contains("No entries"));
+  CHECK(run({"nax", "c", "."}) == 0);
+  CHECK(run({"nax", "c", ".", "-f"}) == 0);
+  auto name = tmp.dir.filename().string() + ".nax";
+  CHECK(run({"nax", "l", name}) == 0 && !output.contains(name));
+  return true;
+}
+
 int main() {
   struct TestCase {
     const char* name;
     bool (*fn)();
   };
-  const std::array<TestCase, 17> cases{{
+  const std::array<TestCase, 18> cases{{
       {"multipage_dedup_candidates", test_multipage_dedup_candidates},
+      {"cli", test_cli},
       {"roundtrip_matrix", test_roundtrip_matrix},
       {"damaged_archive_rollback", test_damaged_archive_rollback},
       {"update_cycles", test_update_cycles},

@@ -148,6 +148,7 @@ class BoundedThreadPool {
 
 export struct CreateOptions {
   PathOptions path_opts;
+  bool overwrite = false;
   bool smart_group = true;
   bool deduplicate = true;
   bool capture_xattrs = true;
@@ -584,7 +585,9 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
   };
 
   for (const auto& tgt : *targets) {
-    if (should_skip_output(tgt.disk_root))
+    std::error_code ec;
+    if (should_skip_output(tgt.disk_root) ||
+        (skip_canonical_file && fs::equivalent(tgt.disk_root, *skip_canonical_file, ec)))
       return fail(ErrorCode::InvalidArgument, "Archive cannot be its own input");
     auto meta = read_native_metadata(tgt.disk_root, capture_xattrs);
     if (!meta) return std::unexpected(meta.error());
@@ -916,12 +919,22 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
     std::span<const fs::path> inputs,
     const CreateOptions& opts) {
   std::error_code ec;
-  if (archive_path.has_parent_path()) {
-    fs::create_directories(archive_path.parent_path(), ec);
+  auto conflict = [&] {
+    return fail(ErrorCode::IoError, std::format(
+        "'{}' already exists. Use -f to overwrite or -o to choose another name.", archive_path.string()));
+  };
+  auto status = fs::symlink_status(archive_path, ec);
+  if (ec && ec != std::errc::no_such_file_or_directory)
+    return fail(ErrorCode::IoError, std::format("{}: {}", archive_path.string(), ec.message()));
+  if (fs::exists(status)) {
+    if (!opts.overwrite) return conflict();
+    if (!fs::is_regular_file(status))
+      return fail(ErrorCode::InvalidArgument, "Only regular files can be overwritten");
   }
-  const fs::path abs_archive = fs::absolute(archive_path, ec).lexically_normal();
-  const fs::path skip_canon = fs::weakly_canonical(abs_archive, ec);
-  const std::optional<fs::path> skip_opt = ec ? std::optional<fs::path>{abs_archive} : std::optional<fs::path>{skip_canon};
+  auto abs_archive = fs::absolute(archive_path, ec);
+  if (ec) return fail(ErrorCode::IoError, ec.message());
+  auto skip_opt = fs::weakly_canonical(abs_archive, ec);
+  if (ec) return fail(ErrorCode::IoError, ec.message());
 
   auto collected = collect_inputs(inputs, opts.path_opts, skip_opt, opts.capture_xattrs);
   if (!collected) return std::unexpected(collected.error());
@@ -965,6 +978,10 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
     master_key = mk;
   }
 
+  if (archive_path.has_parent_path()) {
+    fs::create_directories(archive_path.parent_path(), ec);
+    if (ec) return fail(ErrorCode::IoError, ec.message());
+  }
   StagingDirectory staging;
   if (auto r = staging.create(archive_path.parent_path()); !r) return std::unexpected(r.error());
   const auto tmp_path = staging.path / "archive";
@@ -1073,13 +1090,11 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
 
   auto summary = check_pending_archive(tmp_path, master_key, opts.threads);
   if (!summary) return std::unexpected(summary.error());
-  fs::rename(tmp_path, archive_path, ec);
-  if (ec) {
-    std::error_code rem_ec;
-    fs::remove(tmp_path, rem_ec);
-    return fail(ErrorCode::IoError, std::format("rename '{}' -> '{}': {}",
-                                                tmp_path.string(), archive_path.string(), ec.message()));
-  }
+  if (opts.overwrite) fs::rename(tmp_path, archive_path, ec);
+  else ec = publish_exclusive(tmp_path, archive_path);
+  if (ec == std::errc::file_exists) return conflict();
+  if (ec) return fail(ErrorCode::IoError, std::format("Cannot publish '{}': {}",
+                                                     archive_path.string(), ec.message()));
 
   return summary;
 }

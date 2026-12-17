@@ -80,11 +80,19 @@ else()
   endif()
 endif()
 
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  completions/nax.bash completions/_nax completions/nax.fish)
+file(READ completions/nax.bash NAX_BASH)
+file(READ completions/_nax NAX_ZSH)
+file(READ completions/nax.fish NAX_FISH)
+configure_file(src/completion.cppm.in completion.cppm @ONLY)
+
 add_library(nax_modules STATIC)
 target_compile_features(nax_modules PUBLIC cxx_std_23)
 target_sources(nax_modules
   PUBLIC
-    FILE_SET CXX_MODULES FILES
+    FILE_SET CXX_MODULES BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}" FILES
+      "${CMAKE_CURRENT_BINARY_DIR}/completion.cppm"
       src/core.cppm
       src/platform.cppm
       src/crypto.cppm
@@ -135,3 +143,9 @@ if(_nax_llvm_libcxx_dir)
   set_target_properties(nax_tests PROPERTIES BUILD_RPATH "${_nax_llvm_libcxx_dir}")
 endif()
 add_test(NAME nax_tests COMMAND nax_tests)
+
+include(GNUInstallDirs)
+install(TARGETS nax RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES completions/nax.bash DESTINATION ${CMAKE_INSTALL_DATADIR}/bash-completion/completions RENAME nax)
+install(FILES completions/_nax DESTINATION ${CMAKE_INSTALL_DATADIR}/zsh/site-functions)
+install(FILES completions/nax.fish DESTINATION ${CMAKE_INSTALL_DATADIR}/fish/vendor_completions.d)

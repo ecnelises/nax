@@ -20,6 +20,7 @@ module;
 export module nax.cli;
 
 import nax.core;
+import nax.completion;
 import nax.platform;
 import nax.crypto;
 import nax.codec;
@@ -294,39 +295,104 @@ inline void print_info_summary(const ArchiveInfoSummary& s, const fs::path& path
   }
 }
 
-inline void print_help() {
-  std::cout << "nax " << NAX_VERSION << " - Modern archive tool (C++23 Modules / Zstd / AES-256-GCM / CoW)\n\n"
-            << "Usage:\n"
-            << "  nax c|compress <archive.nax> <inputs...> [options]\n"
-            << "  nax d|decompress <archive> [filters...] [options]   (supports .nax and .tar.*/.zip/.7z)\n"
-            << "  nax l|list <archive> [filters...] [--long|-v] [--tree] [--json]\n"
-            << "  nax a|append <archive.nax> <inputs...> [options]\n"
-            << "  nax rm|remove <archive.nax> <paths-or-globs...>\n"
-            << "  nax info <archive.nax>\n"
-            << "  nax t|verify <archive.nax>\n"
-            << "  nax compact <archive.nax>\n"
-            << "  nax passwd <archive.nax> [--password <old>] [--new-password <new>]\n\n"
-            << "Common Options:\n"
-            << "  -C, --chdir <dir>          Base directory for inputs (create/append) or extract target (d)\n"
-            << "  -o, --out <dir>            Destination directory for extraction (default: .)\n"
-            << "  -e, --encrypt              Encrypt archive pages and index with AES-256-GCM + Argon2id\n"
-            << "  --plaintext-index          With -e, leave file index unencrypted so `list` needs no password\n"
-            << "  --password <pw>            Password (or set NAX_PASSWORD env var)\n"
-            << "  --no-input                 Do not prompt interactively for passwords\n"
-            << "  -l, --level <0..22>        Override Zstd compression level (0 = store)\n"
-            << "  -j, --threads <N>          Worker thread count (default: all cores)\n"
-            << "  --git-ignore               Respect .gitignore/.naxignore and skip .git/.DS_Store\n"
-            << "  --keep-parents             Keep parent directory components instead of stripping to common root\n"
-            << "  --strip-components <N>     Strip N leading path components on create\n"
-            << "  -P, --absolute-paths       Preserve/allow leading '/' absolute paths and external symlinks\n"
-            << "  --no-smart-group           Disable entropy/magic smart grouping (use single .uniform group)\n"
-            << "  --no-dedup                 Disable SHA-256 content deduplication\n"
-            << "  --no-smart-dir             Extract multi-root archives directly without anti-tar-bomb subdir\n"
-            << "  -p, --preserve-permissions Restore setuid/setgid bits and ownership (when root)\n"
-            << "  --no-xattrs                Do not capture or restore extended attributes (xattr)\n"
-            << "  -q, --quiet                Suppress progress bar and summary output\n"
-            << "  -h, --help                 Show this help\n"
-            << "  -V, --version              Show version\n";
+inline std::string_view canonical_command(std::string_view cmd) {
+  if (cmd == "create" || cmd == "compress") return "c";
+  if (cmd == "extract" || cmd == "decompress" || cmd == "x") return "d";
+  if (cmd == "list" || cmd == "ls") return "l";
+  if (cmd == "verify" || cmd == "test") return "t";
+  if (cmd == "append") return "a";
+  if (cmd == "remove") return "rm";
+  if (cmd == "gc") return "compact";
+  if (cmd == "rekey") return "passwd";
+  return cmd;
+}
+
+inline void print_help(std::string_view cmd = {}, bool all = false) {
+  if (cmd.empty()) {
+    std::cout << R"(nax — Fast, modern file archiver
+
+Usage
+  nax c <input>                  Create <name>.nax
+  nax c <inputs...> -o <file>    Create from multiple inputs
+  nax d <archive> [paths...]     Extract all or selected files
+  nax l <archive> [paths...]     List contents
+  nax t <archive>                Verify integrity
+
+More commands
+  a        Append files          rm          Remove entries
+  info     Inspect archive       compact     Reclaim space
+  passwd   Change password       completion  Generate shell completions
+
+Examples
+  nax c photos/
+  nax c src/ docs/ -o project
+  nax d project.nax src/main.cpp
+  nax d backup.tar.gz -C restored/
+
+Run 'nax <command> --help' for details or 'nax --version' for the version.
+)";
+    return;
+  }
+  if (cmd == "completion") {
+    std::cout << "Usage: nax completion bash|zsh|fish\n";
+    return;
+  }
+  const bool pack = cmd == "c" || cmd == "a";
+  if (cmd == "c") {
+    std::cout << R"(Usage: nax c <input>
+       nax c <inputs...> -o <output>
+
+A single input creates <name>.nax in the current directory.
+  -o, --output <file>    Append .nax if needed
+  -f, --force            Replace an existing regular file
+  -e, --encrypt          Encrypt data and index
+)";
+  } else if (cmd == "a") std::cout << "Usage: nax a <archive.nax> <inputs...>\n";
+  else if (cmd == "d" || cmd == "l") {
+    std::cout << "Usage: nax " << cmd << " <archive> [paths or quoted globs...]\n"
+              << "Accepts .nax, .tar.*, .zip and .7z. Omit paths to select everything.\n";
+    if (cmd == "d") std::cout << R"(Examples
+  nax d project.nax src/main.cpp
+  nax d project.nax src/ 'docs/*.md' -C restored/
+
+  -C, --chdir <dir>      Extract here (default: current directory)
+)";
+    else std::cout << "  -v, --long             Show details\n  --tree                 Show tree\n  --json                 Output JSON\n";
+  } else if (cmd == "rm") std::cout << "Usage: nax rm <archive.nax> <paths or quoted globs...>\n";
+  else std::cout << "Usage: nax " << cmd << " <archive.nax>\n";
+  if (pack) std::cout << R"(  -C, --chdir <dir>      Base directory for inputs
+  -l, --level <0..22>    Zstd level (0 stores data)
+  --git-ignore           Respect .gitignore and .naxignore
+)";
+  if (pack || cmd == "d" || cmd == "t")
+    std::cout << "  -j, --threads <N>      Worker count (default: all cores)\n";
+  if (cmd != "l" && cmd != "info")
+    std::cout << "  -q, --quiet            Suppress progress and summary\n";
+  if (cmd == "passwd") std::cout << "  --new-password <pw>    Set new password\n";
+  if (!all) {
+    std::cout << "\nRun 'nax " << cmd << " --help-all' for advanced options.\n";
+    return;
+  }
+  if (cmd == "c") std::cout << R"(  --plaintext-index      With -e, leave the index readable
+  --force-format         Use the exact -o name, even for legacy suffixes
+  Also accepts: nax c <archive.nax> <inputs...>
+)";
+  if (pack) std::cout << R"(  --keep-parents         Keep parent directory components
+  --strip-components <N> Remove leading path components
+  --no-smart-group       Use a single group
+  --no-dedup             Disable content deduplication
+  --page-size <size>     Override page size (K, M, G)
+)";
+  if (cmd == "d") std::cout << R"(  -o, --output <dir>     Alias for -C
+  --no-smart-dir         Skip multi-root subdirectory
+  -p, --preserve-permissions  Restore ownership and privileged bits as root
+)";
+  if (pack || cmd == "d") std::cout << R"(  -P, --absolute-paths   Allow absolute paths and external symlinks
+  --no-xattrs            Skip extended attributes
+)";
+  std::cout << R"(  --password <pw>        Archive password (or NAX_PASSWORD)
+  --no-input             Disable password prompts
+)";
 }
 
 inline Result<std::uint32_t> parse_byte_size(std::string_view s) {
@@ -361,9 +427,9 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     return 1;
   }
 
-  std::string_view cmd = argv[1];
+  const auto cmd = canonical_command(argv[1]);
   if (cmd == "-h" || cmd == "--help" || cmd == "help") {
-    print_help();
+    print_help(argc > 2 ? canonical_command(argv[2]) : std::string_view{});
     return 0;
   }
   if (cmd == "-V" || cmd == "--version" || cmd == "version") {
@@ -371,6 +437,24 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     return 0;
   }
 
+  if (cmd == "completion") {
+    if (argc == 3) {
+      std::string_view shell = argv[2];
+      if (shell == "-h" || shell == "--help") {
+        print_help(cmd);
+        return 0;
+      }
+      auto script = completion_script(shell);
+      if (!script.empty()) {
+        std::cout << script;
+        return 0;
+      }
+    }
+    return report_err(make_error(ErrorCode::InvalidArgument, "Usage: nax completion bash|zsh|fish"));
+  }
+
+  std::optional<fs::path> output;
+  bool positional_only = false;
   CreateOptions copts;
   ExtractOptions eopts;
   ListOptions lopts;
@@ -386,8 +470,12 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
       return std::string(argv[++i]);
     };
 
-    if (arg == "-h" || arg == "--help") {
-      print_help();
+    if (positional_only) {
+      positionals.emplace_back(arg);
+    } else if (arg == "--") {
+      positional_only = true;
+    } else if (arg == "-h" || arg == "--help" || arg == "--help-all") {
+      print_help(cmd, arg == "--help-all");
       return 0;
     } else if (arg == "-C" || arg == "--chdir") {
       auto v = need_val(arg);
@@ -397,7 +485,20 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     } else if (arg == "-o" || arg == "--out" || arg == "--output") {
       auto v = need_val(arg);
       if (!v) return report_err(v.error());
-      eopts.dest_dir = fs::path(*v);
+      if (cmd == "c") {
+        if (output) return report_err(make_error(ErrorCode::InvalidArgument, "Specify -o only once"));
+        output = *v;
+      } else if (cmd == "d") {
+        eopts.dest_dir = fs::path(*v);
+      } else return report_err(make_error(ErrorCode::InvalidArgument, "-o requires c or d"));
+    } else if (cmd == "c" && arg.size() > 1 && arg[0] == '-' && arg.find_first_not_of("efqP", 1) == std::string_view::npos) {
+      copts.overwrite |= arg.contains('f');
+      copts.encrypt |= arg.contains('e');
+      copts.path_opts.preserve_absolute |= arg.contains('P');
+      quiet |= arg.contains('q');
+      copts.quiet = quiet;
+    } else if (cmd == "c" && arg == "--force") {
+      copts.overwrite = true;
     } else if (arg == "--keep-parents") {
       copts.path_opts.keep_parents = true;
     } else if (arg == "--strip-components") {
@@ -473,20 +574,34 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     }
   }
 
-  if (cmd == "c" || cmd == "compress" || cmd == "create") {
-    if (positionals.size() < 2) {
-      return report_err(make_error(ErrorCode::InvalidArgument, "Usage: nax c <archive.nax> <inputs...>"));
+  if (cmd == "c") {
+    if (positionals.empty())
+      return report_err(make_error(ErrorCode::InvalidArgument, "Usage: nax c <inputs...> [-o <output>]"));
+    std::vector<fs::path> inputs(positionals.begin(), positionals.end());
+    fs::path archive_path;
+    auto has_suffix = [](const fs::path& p) {
+      return to_ascii_lower(p.filename().string()).ends_with(".nax");
+    };
+    if (output) {
+      archive_path = *output;
+      if (!archive_path.has_filename() || archive_path.filename() == "." || archive_path.filename() == "..")
+        return report_err(make_error(ErrorCode::InvalidArgument, "-o requires a filename"));
+      if (!force_format && looks_like_legacy_filename(archive_path))
+        return report_err(make_error(ErrorCode::Unsupported, "nax only creates .nax archives. Use --force-format for an exact name."));
+      if (!force_format && !has_suffix(archive_path)) archive_path += ".nax";
+    } else if (inputs.size() > 1 && has_suffix(inputs.front())) {
+      archive_path = inputs.front();
+      inputs.erase(inputs.begin());
+    } else {
+      auto targets = resolve_input_targets(inputs, copts.path_opts);
+      if (!targets) return report_err(targets.error());
+      if (inputs.size() > 1)
+        return report_err(make_error(ErrorCode::InvalidArgument, "Multiple inputs require -o <output>"));
+      archive_path = targets->front().disk_root.filename();
+      if (archive_path.empty())
+        return report_err(make_error(ErrorCode::InvalidArgument, "Use -o <output> for a filesystem root"));
+      archive_path += ".nax";
     }
-    const fs::path archive_path(positionals[0]);
-    if (!force_format && looks_like_legacy_filename(archive_path)) {
-      return report_err(make_error(
-          ErrorCode::Unsupported,
-          std::format("Refusing to create legacy format '{}': nax only creates .nax archives "
-                      "(use .nax extension, or --force-format to write .nax format anyway).",
-                      archive_path.string())));
-    }
-    std::vector<fs::path> inputs;
-    for (std::size_t i = 1; i < positionals.size(); ++i) inputs.emplace_back(positionals[i]);
 
     auto res = create_archive(archive_path, inputs, copts);
     if (!res) return report_err(res.error());
@@ -501,7 +616,7 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     return 0;
   }
 
-  if (cmd == "d" || cmd == "x" || cmd == "decompress" || cmd == "extract") {
+  if (cmd == "d") {
     if (positionals.empty()) {
       return report_err(make_error(ErrorCode::InvalidArgument, "Usage: nax d <archive> [filters...]"));
     }
@@ -512,6 +627,8 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
         ? extract_archive(archive_path, eopts)
         : extract_legacy_archive(archive_path, eopts);
     if (!res) return report_err(res.error());
+    if (!eopts.filters.empty() && *res == 0)
+      return report_err(make_error(ErrorCode::NotFound, "No entries matched. Use 'nax l' to check archive paths."));
     if (!quiet) {
       std::cout << out_style.green("Extracted ") << *res << " entries from "
                 << archive_path.string() << '\n';
@@ -519,7 +636,7 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     return 0;
   }
 
-  if (cmd == "l" || cmd == "ls" || cmd == "list") {
+  if (cmd == "l") {
     if (positionals.empty()) {
       return report_err(make_error(ErrorCode::InvalidArgument, "Usage: nax list <archive> [filters...]"));
     }
@@ -540,7 +657,7 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     return 0;
   }
 
-  if (cmd == "a" || cmd == "append") {
+  if (cmd == "a") {
     if (positionals.size() < 2) {
       return report_err(make_error(ErrorCode::InvalidArgument, "Usage: nax append <archive.nax> <inputs...>"));
     }
@@ -557,7 +674,7 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     return 0;
   }
 
-  if (cmd == "rm" || cmd == "remove") {
+  if (cmd == "rm") {
     if (positionals.size() < 2) {
       return report_err(make_error(ErrorCode::InvalidArgument, "Usage: nax rm <archive.nax> <patterns...>"));
     }
@@ -583,7 +700,7 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     return 0;
   }
 
-  if (cmd == "t" || cmd == "test" || cmd == "verify") {
+  if (cmd == "t") {
     if (positionals.empty()) {
       return report_err(make_error(ErrorCode::InvalidArgument, "Usage: nax verify <archive.nax>"));
     }
@@ -599,7 +716,7 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     return 0;
   }
 
-  if (cmd == "compact" || cmd == "gc") {
+  if (cmd == "compact") {
     if (positionals.empty()) {
       return report_err(make_error(ErrorCode::InvalidArgument, "Usage: nax compact <archive.nax>"));
     }
@@ -613,7 +730,7 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     return 0;
   }
 
-  if (cmd == "passwd" || cmd == "rekey") {
+  if (cmd == "passwd") {
     if (positionals.empty()) {
       return report_err(make_error(ErrorCode::InvalidArgument, "Usage: nax passwd <archive.nax>"));
     }
