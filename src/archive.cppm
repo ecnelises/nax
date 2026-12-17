@@ -615,6 +615,19 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
   return items;
 }
 
+// Only earlier files can supply reusable extents. A size hit is a candidate,
+// never proof of equality. Include solid-page files and existing archive entries.
+struct DedupIndex {
+  std::unordered_set<std::uint64_t> sizes;
+  std::unordered_map<Sha256Digest, std::vector<ExtentRecord>, Sha256Hash> by_digest;
+
+  void remember(std::uint64_t size, const Sha256Digest& digest,
+                const std::vector<ExtentRecord>& extents) {
+    sizes.insert(size);
+    by_digest.try_emplace(digest, extents);
+  }
+};
+
 class PagePipelineWriter {
  public:
   PagePipelineWriter(
@@ -659,11 +672,11 @@ class PagePipelineWriter {
   Result<std::vector<ExtentRecord>> add_regular_file(
       const fs::path& disk_path,
       std::string_view archive_path,
-      std::uint64_t file_size,
+      const NativeMetadata& source,
       std::uint32_t group_id,
-      bool deduplicate,
-      std::unordered_map<Sha256Digest, std::vector<ExtentRecord>, Sha256Hash>& dedup_map,
+      DedupIndex* dedup,
       Sha256Digest& out_content_sha256) {
+    const auto file_size = source.size;
     auto rf = RandomAccessFile::open(disk_path, FileOpenMode::ReadOnly);
     if (!rf) return std::unexpected(rf.error());
     auto size = rf->size();
@@ -679,15 +692,14 @@ class PagePipelineWriter {
     const GroupRecord& grp = groups_.at(group_id);
     const std::size_t target_psz = std::max<std::size_t>(4096, grp.target_page_size);
 
-    // Hash whole file first if large or dedup enabled; for small/medium files (<= target_psz)
-    // read once into memory and avoid double reading.
+    // Files that fit in one page can be hashed and packed from the same buffer.
     if (file_size <= target_psz) {
       std::vector<std::byte> file_data(static_cast<std::size_t>(file_size));
       if (auto r = rf->read_at(0, file_data); !r) return std::unexpected(r.error());
       out_content_sha256 = sha256(file_data);
 
-      if (deduplicate) {
-        if (auto it = dedup_map.find(out_content_sha256); it != dedup_map.end()) {
+      if (dedup) {
+        if (auto it = dedup->by_digest.find(out_content_sha256); it != dedup->by_digest.end()) {
           if (progress_) progress_->advance(file_size, 1, archive_path);
           return it->second;
         }
@@ -709,13 +721,23 @@ class PagePipelineWriter {
       const std::uint32_t pid = active.page_id;
       active.buf.insert(active.buf.end(), file_data.begin(), file_data.end());
       std::vector<ExtentRecord> exts{ExtentRecord{pid, off_in_page, file_size}};
-      if (deduplicate) dedup_map.emplace(out_content_sha256, exts);
+      if (dedup) dedup->remember(file_size, out_content_sha256, exts);
       if (progress_) progress_->advance(file_size, 1, archive_path);
       return exts;
     }
 
-    // Only deduplication needs a preliminary pass.
-    if (deduplicate) {
+    auto check_source = [&]() -> Result<void> {
+      auto after = read_native_metadata(disk_path, false);
+      if (!after) return std::unexpected(after.error());
+      if (after->kind != source.kind || after->size != file_size || after->mtime_ns != source.mtime_ns ||
+          after->dev != source.dev || after->ino != source.ino)
+        return fail(ErrorCode::IoError, std::format("Input changed while packing: {}", archive_path));
+      return {};
+    };
+
+    // For the first file of each size, hash while submitting pages.
+    const bool prehash = dedup && dedup->sizes.contains(file_size);
+    if (prehash) {
       Sha256Hasher hasher;
       std::vector<std::byte> hbuf(1024 * 1024);
       std::uint64_t off = 0;
@@ -728,7 +750,8 @@ class PagePipelineWriter {
         off += chunk;
       }
       out_content_sha256 = hasher.finalize();
-      if (auto it = dedup_map.find(out_content_sha256); it != dedup_map.end()) {
+      if (auto it = dedup->by_digest.find(out_content_sha256); it != dedup->by_digest.end()) {
+        if (auto r = check_source(); !r) return std::unexpected(r.error());
         if (progress_) progress_->advance(file_size, 1, archive_path);
         return it->second;
       }
@@ -758,12 +781,11 @@ class PagePipelineWriter {
     }
 
     const auto digest = packed.finalize();
-    size = rf->size();
-    if (!size) return std::unexpected(size.error());
-    if (*size != file_size || (deduplicate && digest != out_content_sha256))
+    if (auto r = check_source(); !r) return std::unexpected(r.error());
+    if (prehash && digest != out_content_sha256)
       return fail(ErrorCode::IoError, std::format("Input changed while packing: {}", archive_path));
     out_content_sha256 = digest;
-    if (deduplicate) dedup_map.emplace(out_content_sha256, exts);
+    if (dedup) dedup->remember(file_size, out_content_sha256, exts);
     return exts;
   }
 
@@ -969,7 +991,7 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
       *out_file, FILE_HEADER_SIZE, hdr.archive_uuid, master_key,
       opts.encrypt, opts.threads, 0, {}, {}, &progress);
 
-  std::unordered_map<Sha256Digest, std::vector<ExtentRecord>, Sha256Hash> dedup_map;
+  DedupIndex dedup;
   std::vector<ArchiveEntry> entries;
   entries.reserve(collected->size());
 
@@ -1000,7 +1022,7 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
       }
       const std::uint32_t gid = writer.ensure_group(cat, opts.level_override, opts.page_size_override);
       auto exts = writer.add_regular_file(
-          item.disk_path, e.path, e.raw_size, gid, opts.deduplicate, dedup_map, e.content_sha256);
+          item.disk_path, e.path, e.platform_meta, gid, opts.deduplicate ? &dedup : nullptr, e.content_sha256);
       if (!exts) {
         progress.finish();
         writer.wait_for_writes();
@@ -1659,12 +1681,13 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> append_archive(
     max_pid = std::max(max_pid, p.page_id + 1);
   }
 
-  std::unordered_map<Sha256Digest, std::vector<ExtentRecord>, Sha256Hash> dedup_map;
+  DedupIndex dedup;
   std::unordered_map<std::string, std::size_t> existing_by_path;
   for (std::size_t i = 0; i < index.entries.size(); ++i) {
     existing_by_path[index.entries[i].path] = i;
-    if (index.entries[i].kind == EntryKind::Regular && index.entries[i].raw_size > 0) {
-      dedup_map.emplace(index.entries[i].content_sha256, index.entries[i].extents);
+    const auto& e = index.entries[i];
+    if (opts.deduplicate && e.kind == EntryKind::Regular && e.raw_size > 0) {
+      dedup.remember(e.raw_size, e.content_sha256, e.extents);
     }
   }
 
@@ -1709,7 +1732,7 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> append_archive(
       }
       const std::uint32_t gid = writer.ensure_group(cat, opts.level_override, opts.page_size_override);
       auto exts = writer.add_regular_file(
-          item.disk_path, e.path, e.raw_size, gid, opts.deduplicate, dedup_map, e.content_sha256);
+          item.disk_path, e.path, e.platform_meta, gid, opts.deduplicate ? &dedup : nullptr, e.content_sha256);
       if (!exts) {
         progress.finish();
         writer.wait_for_writes();

@@ -88,6 +88,8 @@ static std::vector<std::byte> make_random_bytes(std::size_t n, std::uint32_t see
 }
 
 static bool test_classifier_and_entropy() {
+  CHECK(make_default_group(0, GroupCategory::FastBinary).codec_level == 3);
+  CHECK(make_default_group(0, GroupCategory::FastBinary, 1).codec_level == 1);
   const auto rand_buf = make_random_bytes(4096, 42);
   CHECK(compute_shannon_entropy(rand_buf) > 7.8);
   CHECK(classify_file("unknown_blob.dat", rand_buf) == GroupCategory::StoreMedia);
@@ -178,6 +180,46 @@ static bool test_multigroup_solid_and_multipage_roundtrip() {
 
   auto got_tiny = read_entire_file(root / "tiny" / "file_42.txt");
   CHECK(got_tiny.has_value());
+  return true;
+}
+
+static bool test_multipage_dedup_candidates() {
+  TempDirGuard tmp("size_candidates");
+  const auto src = tmp.dir / "src";
+  const auto archive = tmp.dir / "pages.nax";
+  const auto first = make_random_bytes(16385, 21);
+  auto different = first;
+  different.back() ^= std::byte{1};
+  const auto unique = make_random_bytes(16386, 22);
+  write_bytes_file(src / "a", first);
+  write_bytes_file(src / "b", different);
+  write_bytes_file(src / "c", first);
+  write_bytes_file(src / "d", unique);
+  CreateOptions c;
+  c.quiet = true;
+  c.page_size_override = 4096;
+  auto created = create_archive(archive, std::array{src}, c);
+  CHECK(created && created->dedup_saved_bytes == first.size());
+  CHECK(created->total_page_raw_bytes == 2 * first.size() + unique.size());
+
+  // The first incoming file of this size can reuse pages from the old index.
+  write_bytes_file(tmp.dir / "append", different);
+  auto appended = append_archive(archive, std::array{tmp.dir / "append"}, c);
+  CHECK(appended && appended->total_page_raw_bytes == created->total_page_raw_bytes);
+  CHECK(appended->dedup_saved_bytes == 2 * first.size());
+  ExtractOptions x;
+  x.quiet = true;
+  x.smart_dir = false;
+  x.dest_dir = tmp.dir / "out";
+  CHECK(extract_archive(archive, x));
+  for (auto name : {"src/a", "src/b", "src/c", "src/d", "append"}) {
+    auto expected = read_entire_file(tmp.dir / name);
+    auto actual = read_entire_file(x.dest_dir / name);
+    CHECK(expected && actual && *actual == *expected);
+  }
+  c.deduplicate = false;
+  auto plain = create_archive(tmp.dir / "plain.nax", std::array{src}, c);
+  CHECK(plain && plain->total_page_raw_bytes == 3 * first.size() + unique.size());
   return true;
 }
 
@@ -915,7 +957,8 @@ int main() {
     const char* name;
     bool (*fn)();
   };
-  const std::array<TestCase, 16> cases{{
+  const std::array<TestCase, 17> cases{{
+      {"multipage_dedup_candidates", test_multipage_dedup_candidates},
       {"roundtrip_matrix", test_roundtrip_matrix},
       {"damaged_archive_rollback", test_damaged_archive_rollback},
       {"update_cycles", test_update_cycles},

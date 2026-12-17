@@ -6,12 +6,12 @@ A modern, fast, self-describing archive tool written in **C++23 Named Modules** 
 
 ## Key Features
 
-- **Smart Content-Aware Grouping**: Samples file headers (`4 KiB` magic bytes + Shannon entropy) to route incompressible media/archives into `.store` (`16 KiB`-aligned when unencrypted), executables into `.binary` (Zstd-1), source/text into `.text` (solid Zstd-9), and general data into `.data` (Zstd-3). Automatically falls back to `Store` if compression does not shrink a page.
+- **Smart Content-Aware Grouping**: Samples file headers (`4 KiB` magic bytes + Shannon entropy) to route incompressible media/archives into `.store` (`16 KiB`-aligned when unencrypted), executables into `.binary` (Zstd-3), source/text into `.text` (solid Zstd-9), and general data into `.data` (Zstd-3). Automatically falls back to `Store` if compression does not shrink a page.
 - **Paged Solid Frames + Trailing Index**:
   - Multi-threaded compression, decompression, and verification across pages.
   - Selective extraction scans the index and decodes only pages needed by the selected files.
   - `append` and `rm` reuse existing pages and rewrite the index. `compact` reclaims orphaned pages while preserving authenticated page IDs.
-- **SHA-256 Content Deduplication + CoW Extraction**: Identical regular files share stored extents inside the archive and extract as independent CoW clones on APFS (`clonefile`) / Btrfs & XFS (`FICLONE`).
+- **SHA-256 Content Deduplication + CoW Extraction**: For multi-page files, creation and append hash data as pages are submitted. A preliminary hash pass is needed only when deduplication is enabled and a previously indexed file has the same size. Identical regular files share stored extents inside the archive and extract as independent CoW clones on APFS (`clonefile`) / Btrfs & XFS (`FICLONE`).
 - **Built-in Authenticated Encryption**: Opt-in `-e / --encrypt` uses **AES-256-GCM** per page and index (with UUID/Group/Page/Codec/Size bound into AAD) and **Argon2id** key wrapping for password rotation without re-encrypting data pages via `nax passwd`.
 - **Anti-Tar-Bomb & Traversal Defense**: Multi-root archives extract automatically into a `<stem>/` subdirectory; all paths and symlink targets are validated upfront to block `..` traversal and external symlink escapes.
 - **Natural Path Handling & Cross-Platform Metadata**: Automatically anchors single absolute paths to their parent directory and strips the deepest common parent for multiple absolute paths; preserves POSIX permissions, macOS `st_flags` and native `xattr` (no `._*` AppleDouble files), Windows attributes, and `--git-ignore`.

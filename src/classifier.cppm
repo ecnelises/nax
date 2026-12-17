@@ -177,7 +177,7 @@ export [[nodiscard]] inline GroupRecord make_default_group(
       break;
     case GroupCategory::FastBinary:
       g.default_codec = CodecId::Zstd;
-      g.codec_level = (level_override >= 1) ? level_override : 1;
+      g.codec_level = (level_override >= 1) ? level_override : 3;
       g.target_page_size = 8U * 1024U * 1024U;
       break;
     case GroupCategory::DefaultData:
