@@ -76,6 +76,10 @@ export [[nodiscard]] inline Result<std::vector<std::byte>> decompress_page_paylo
     return fail(ErrorCode::CodecError, "Unsupported decompression codec");
   }
 
+  const auto frame_size = ZSTD_getFrameContentSize(stored.data(), stored.size());
+  if (frame_size == ZSTD_CONTENTSIZE_ERROR ||
+      (frame_size != ZSTD_CONTENTSIZE_UNKNOWN && frame_size != expected_raw_size))
+    return fail(ErrorCode::CodecError, "Invalid Zstd frame size");
   std::vector<std::byte> out(static_cast<std::size_t>(expected_raw_size));
   const std::size_t decompressed_sz = ZSTD_decompress(
       out.data(), out.size(), stored.data(), stored.size());

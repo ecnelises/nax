@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -39,10 +40,10 @@ using namespace nax;
 struct TempDirGuard {
   fs::path dir;
   explicit TempDirGuard(std::string_view name) {
-    dir = fs::temp_directory_path() / std::format("nax_test_{}_{}", name, std::rand());
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
+    std::array<std::byte, 16> id{};
+    if (!random_bytes(id)) throw std::runtime_error("Cannot generate test directory name");
+    dir = fs::temp_directory_path() / std::format("nax_test_{}_{}", name, to_hex(id));
+    if (!fs::create_directory(dir)) throw std::runtime_error("Cannot reserve test directory");
   }
   ~TempDirGuard() {
     std::error_code ec;
@@ -634,12 +635,292 @@ static bool test_legacy_tar_gz_and_bz2_extraction() {
   return true;
 }
 
+static bool test_roundtrip_matrix() {
+  TempDirGuard tmp("matrix");
+  const auto src = tmp.dir / "tree";
+  fs::create_directories(src / "empty");
+  const std::array sizes{0, 1, 63, 64, 65, 4095, 4096, 4097, 8191, 8192, 8193, 65537};
+  for (int n : sizes) {
+    write_bytes_file(src / "a b" / std::to_string(n), make_random_bytes(n, n));
+    write_text_file(src / "文本" / std::to_string(n), std::string(n, 'a'));
+  }
+  fs::copy_file(src / "a b/65537", src / "copy");
+  const auto archive = tmp.dir / "test.nax";
+  for (int mode = 0; mode < 8; ++mode) {
+    CreateOptions c;
+    c.quiet = true;
+    c.page_size_override = 4096;
+    c.level_override = std::array{-1, 0, 1, 9}[mode % 4];
+    c.deduplicate = (mode & 1) == 0;
+    c.smart_group = (mode & 2) == 0;
+    c.threads = mode % 2 ? 1 : 4;
+    c.encrypt = mode >= 4;
+    c.encrypt_index = mode < 6;
+    if (c.encrypt) c.password = "matrix";
+    CHECK(create_archive(archive, std::array{src}, c));
+    CHECK(verify_archive(archive, c.password, c.threads, true, false));
+    ExtractOptions x;
+    x.quiet = true;
+    x.allow_prompt = false;
+    x.threads = c.threads;
+    x.cow_dedup_clone = (mode & 2) == 0;
+    x.dest_dir = tmp.dir / std::to_string(mode);
+    if (c.encrypt && !c.encrypt_index) {
+      CHECK(read_archive_entries_for_list(archive, ListOptions{}));
+      x.password = "incorrect";
+      CHECK(!extract_archive(archive, x));
+      CHECK(!fs::exists(x.dest_dir));
+    }
+    x.password = c.password;
+    CHECK(extract_archive(archive, x));
+    const auto restored = x.dest_dir / "tree";
+    CHECK(fs::is_empty(restored / "empty"));
+    for (const auto& item : fs::recursive_directory_iterator(src)) {
+      const auto target = restored / item.path().lexically_relative(src);
+      if (item.is_directory()) {
+        CHECK(fs::is_directory(target));
+      } else {
+        auto before = read_entire_file(item.path());
+        auto after = read_entire_file(target);
+        CHECK(before && after && *before == *after);
+      }
+    }
+  }
+  return true;
+}
+
+static bool test_damaged_archive_rollback() {
+  TempDirGuard tmp("damage");
+  const auto src = tmp.dir / "data";
+  const auto archive = tmp.dir / "data.nax";
+  write_bytes_file(src / "a", make_random_bytes(12345, 7));
+  write_text_file(src / "b", "small file");
+  CreateOptions c;
+  c.quiet = true;
+  c.threads = 2;
+  c.page_size_override = 4096;
+  CHECK(create_archive(archive, std::array{src}, c));
+  auto h = open_nax_archive_v1(archive, std::nullopt, true);
+  CHECK(h && h->index.pages.size() >= 4);
+  h->file.close();
+  auto original = read_entire_file(archive);
+  CHECK(original);
+  ExtractOptions x;
+  x.quiet = true;
+  x.threads = 2;
+  x.dest_dir = tmp.dir / "out";
+  const auto sentinel = make_random_bytes(39, 3);
+  write_bytes_file(x.dest_dir / "data/a", sentinel);
+  auto rejected = [&]() {
+    CHECK(!verify_archive(archive, std::nullopt, 2, true, false));
+    CHECK(!extract_archive(archive, x));
+    auto existing = read_entire_file(x.dest_dir / "data/a");
+    CHECK(existing && *existing == sentinel);
+    CHECK(!fs::exists(x.dest_dir / "data/b"));
+    for (const auto& item : fs::directory_iterator(x.dest_dir))
+      CHECK(item.path().filename() == "data");
+    return true;
+  };
+  for (std::size_t n : std::vector<std::size_t>{0, 1, FILE_HEADER_SIZE - 1, FILE_HEADER_SIZE,
+                                               h->footer.index_offset, original->size() - 1}) {
+    write_bytes_file(archive, std::span(*original).first(n));
+    CHECK(rejected());
+  }
+  std::vector<std::size_t> offsets{0, FILE_HEADER_SIZE - 1, h->footer.index_offset,
+                                   original->size() - FILE_FOOTER_SIZE, original->size() - 1};
+  for (const auto& page : h->index.pages) offsets.push_back(page.file_offset + page.stored_size / 2);
+  for (auto offset : offsets) {
+    auto damaged = *original;
+    damaged[offset] ^= std::byte{0x01};
+    write_bytes_file(archive, damaged);
+    CHECK(rejected());
+    CHECK(!compact_archive(archive, std::nullopt, true, false));
+    auto unchanged = read_entire_file(archive);
+    CHECK(unchanged && *unchanged == damaged);
+  }
+
+  // Keep valid checksums on the outer index to exercise file-level verification.
+  for (int mode = 0; mode < 6; ++mode) {
+    auto idx = h->index;
+    auto& split = idx.entries.at(1);
+    CHECK(split.extents.size() >= 3);
+    if (mode == 0) std::swap(split.extents[0], split.extents[1]);
+    if (mode == 1) idx.entries.at(2).content_sha256[0] ^= std::byte{1};
+    if (mode == 2) split.extents.front().offset_in_page = UINT64_MAX;
+    if (mode == 3) split.extents.front().page_id = UINT32_MAX;
+    if (mode == 4) idx.pages.back().page_id = idx.pages.front().page_id;
+    if (mode == 5) idx.pages.front().file_offset = UINT64_MAX;
+    auto bytes = idx.serialize();
+    bytes.insert(bytes.begin(), static_cast<std::byte>(CodecId::Store));
+    auto footer = h->footer;
+    footer.index_stored_size = bytes.size();
+    footer.index_raw_size = bytes.size() - 1;
+    std::copy_n(sha256(bytes).begin(), 16, footer.index_checksum16.begin());
+    write_bytes_file(archive, std::span(*original).first(footer.index_offset));
+    auto f = RandomAccessFile::open(archive, FileOpenMode::ReadWriteExisting);
+    CHECK(f && f->write_at(footer.index_offset, bytes));
+    CHECK(f->write_at(footer.index_offset + bytes.size(), footer.serialize()));
+    f->close();
+    CHECK(rejected());
+  }
+  auto invalid = ArchiveIndex{}.serialize();
+  std::fill_n(invalid.begin() + 16, 4, std::byte{0xff});
+  CHECK(!ArchiveIndex::deserialize(invalid));
+  auto compressed = compress_page_payload(CodecId::Zstd, 3, make_random_bytes(1024, 1));
+  CHECK(compressed);
+  CHECK(!decompress_page_payload(CodecId::Zstd, compressed->second, 1024));
+
+  write_bytes_file(archive, *original);
+  CHECK(extract_archive(archive, x));
+  auto recovered = read_entire_file(x.dest_dir / "data/a");
+  CHECK(recovered && *recovered == make_random_bytes(12345, 7));
+  return true;
+}
+
+static bool test_update_cycles() {
+  TempDirGuard tmp("cycles");
+  const auto src = tmp.dir / "tree";
+  const auto archive = tmp.dir / "versions.nax";
+  const auto shared = make_random_bytes(32771, 74);
+  write_bytes_file(src / "keep", shared);
+  write_bytes_file(src / "change", shared);
+  CreateOptions c;
+  c.threads = 3;
+  c.quiet = true;
+  c.page_size_override = 4096;
+  CHECK(create_archive(archive, std::array{src}, c));
+  c.path_opts.chdir = tmp.dir;
+  c.path_opts.keep_parents = true;
+  for (int i = 0; i < 10; ++i) {
+    auto next = i % 3 ? make_random_bytes(4097 * i, i) : shared;
+    write_bytes_file(src / "change", next);
+    write_bytes_file(src / "drop", make_random_bytes(8195, 55 + i));
+    CHECK(append_archive(archive, std::array{fs::path("tree/change"), fs::path("tree/drop")}, c));
+    auto removed = remove_entries(archive, std::array{std::string("tree/drop")}, std::nullopt);
+    CHECK(removed && *removed == 1);
+    auto compacted = compact_archive(archive, std::nullopt, true);
+    CHECK(compacted && compacted->dead_bytes == 0);
+    CHECK(verify_archive(archive, std::nullopt, 2, true));
+    ExtractOptions x;
+    x.dest_dir = tmp.dir / "out";
+    x.quiet = true;
+    x.threads = 2;
+    CHECK(extract_archive(archive, x));
+    auto kept = read_entire_file(x.dest_dir / "tree/keep");
+    auto changed = read_entire_file(x.dest_dir / "tree/change");
+    CHECK(kept && *kept == shared && changed && *changed == next);
+    CHECK(!fs::exists(x.dest_dir / "tree/drop"));
+  }
+  return true;
+}
+
+static bool test_input_conflicts() {
+  TempDirGuard tmp("conflicts");
+  const auto archive = tmp.dir / "a.nax";
+  const auto first = tmp.dir / "a/same";
+  const auto second = tmp.dir / "b/same";
+  write_text_file(first, "first");
+  write_text_file(second, "second");
+  CreateOptions c;
+  c.quiet = true;
+  CHECK(create_archive(archive, std::array{first}, c));
+  auto original = read_entire_file(archive);
+  CHECK(original);
+  CHECK(!create_archive(archive, std::array{archive}, c));
+#if !defined(_WIN32)
+  fs::create_symlink("../outside", tmp.dir / "escape");
+  CHECK(!create_archive(archive, std::array{tmp.dir / "escape"}, c));
+#endif
+  c.path_opts.strip_components = 1;
+  CHECK(!create_archive(archive, std::array{first, second}, c));
+  CHECK(!append_archive(archive, std::array{first, second}, c));
+  auto after = read_entire_file(archive);
+  CHECK(after && *after == *original);
+  return true;
+}
+
+static bool test_hardlink_updates() {
+#if !defined(_WIN32)
+  TempDirGuard tmp("links");
+  const auto src = tmp.dir / "links";
+  const auto archive = tmp.dir / "links.nax";
+  const auto data = make_random_bytes(9123, 91);
+  write_bytes_file(src / "a", data);
+  fs::create_hard_link(src / "a", src / "b");
+  fs::create_hard_link(src / "a", src / "c");
+  CreateOptions c;
+  c.quiet = true;
+  CHECK(create_archive(archive, std::array{src}, c));
+  ExtractOptions x;
+  x.dest_dir = tmp.dir / "out";
+  x.quiet = true;
+  auto handle = open_nax_archive_v1(archive, std::nullopt, true);
+  CHECK(handle);
+  std::string primary;
+  for (const auto& e : handle->index.entries) {
+    if (e.kind == EntryKind::Hardlink) {
+      primary = e.link_target;
+      x.filters.push_back(e.path);
+    }
+  }
+  CHECK(x.filters.size() == 2);
+  const auto excluded = x.dest_dir / primary;
+  write_text_file(excluded, "existing");
+  CHECK(extract_archive(archive, x));
+  CHECK(fs::equivalent(x.dest_dir / x.filters[0], x.dest_dir / x.filters[1]));
+  CHECK(!fs::equivalent(excluded, x.dest_dir / x.filters[0]));
+  CHECK(fs::file_size(excluded) == 8);
+
+  x.dest_dir = tmp.dir / "conflict";
+  x.filters.clear();
+  const auto conflict = x.dest_dir / (primary == "links/b" ? "links/c" : "links/b");
+  fs::create_directories(conflict);
+  write_text_file(x.dest_dir / primary, "existing");
+  CHECK(!extract_archive(archive, x));
+  CHECK(fs::is_directory(conflict));
+  CHECK(fs::file_size(x.dest_dir / primary) == 8);
+
+  x.dest_dir = tmp.dir / "single";
+  x.filters = {"links/b"};
+  CHECK(extract_archive(archive, x));
+  CHECK(!fs::exists(x.dest_dir / "links/a"));
+  auto single = read_entire_file(x.dest_dir / "links/b");
+  CHECK(single && *single == data);
+  fs::remove(src / "a");
+  write_text_file(src / "a", "replacement");
+  c.path_opts.chdir = tmp.dir;
+  c.path_opts.keep_parents = true;
+  CHECK(append_archive(archive, std::array{fs::path("links/a")}, c));
+  x.filters.clear();
+  CHECK(extract_archive(archive, x));
+  CHECK(fs::equivalent(x.dest_dir / "links/b", x.dest_dir / "links/c"));
+  CHECK(!fs::equivalent(x.dest_dir / "links/a", x.dest_dir / "links/b"));
+  CHECK(remove_entries(archive, std::array{std::string("links/b")}, std::nullopt));
+  CHECK(compact_archive(archive, std::nullopt, true));
+  x.dest_dir = tmp.dir / "new";
+  CHECK(extract_archive(archive, x));
+  auto last = read_entire_file(x.dest_dir / "links/c");
+  CHECK(last && *last == data);
+  CHECK(!fs::exists(x.dest_dir / "links/b"));
+  fs::create_directory_symlink(src, tmp.dir / "redirect");
+  x.dest_dir = tmp.dir / "redirect";
+  CHECK(!extract_archive(archive, x));
+  CHECK(!fs::exists(src / "links"));
+#endif
+  return true;
+}
+
 int main() {
   struct TestCase {
     const char* name;
     bool (*fn)();
   };
-  const std::array<TestCase, 11> cases{{
+  const std::array<TestCase, 16> cases{{
+      {"roundtrip_matrix", test_roundtrip_matrix},
+      {"damaged_archive_rollback", test_damaged_archive_rollback},
+      {"update_cycles", test_update_cycles},
+      {"input_conflicts", test_input_conflicts},
+      {"hardlink_updates", test_hardlink_updates},
       {"classifier_and_entropy", test_classifier_and_entropy},
       {"multigroup_solid_and_multipage_roundtrip", test_multigroup_solid_and_multipage_roundtrip},
       {"dedup_and_cow_extraction", test_dedup_and_cow_extraction},

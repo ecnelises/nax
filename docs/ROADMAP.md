@@ -6,6 +6,11 @@
 
 ## 已完成 (v0.1 Milestone)
 
+- **归档完整性与恢复验证**
+  - 创建、追加、删除与整理在替换原包前重新解码临时包，校验页摘要、范围及按顺序重建的普通文件 SHA-256。整理保留加密页 ID，更新硬链接主文件时保留其余链接的数据。
+  - 原生解压在临时目录中回读校验普通文件并创建链接，再逐项替换。筛选解压即使排除主文件名，也保留所选硬链接之间的关系。安装或设置元数据失败时，目标目录仍可能只完成部分更新。
+  - 回归测试覆盖页边界、空文件、去重、加密索引与明文索引、损坏和截断、文件错序、路径冲突及多轮更新。
+
 - **现代 C++23 纯模块工程体系**
   - 基于 CMake 3.28+ `FILE_SET CXX_MODULES` 与 Ninja 构建，项目内部 **100% 使用命名模块（`.cppm`）**，零内部 `.h`/`.hpp` 头文件。
   - 所有第三方 C 库（OpenSSL、Zstd、libarchive）及系统头均隔离在各模块的 Global Module Fragment 中。
@@ -21,9 +26,9 @@
 - **内置认证加密（AES-256-GCM + Argon2id）**
   - 信封密钥机制（Random 256-bit Master Key + Argon2id KEK 包裹，支持 Scrypt 回退）。
   - 每个 Page 绑定 `(UUID, GroupID, PageID, Codec, RawSize)` 作为 GCM AAD，防篡改、防块重排与防截断。
-  - 默认加密文件目录索引，支持 `--plaintext-index` 选项，以及 $O(1)$ 毫秒级 `nax passwd` 改密。
+  - 默认加密文件目录索引，支持 `--plaintext-index` 选项，以及无需重加密数据页的 `nax passwd` 改密。
 - **APFS / Btrfs / XFS CoW 优化**
-  - macOS `clonefile(2)` 与 Linux `ioctl(FICLONE)`：用于 `append`/`rm`/`passwd` 的零额外物理空间原子克隆更新，以及解压阶段对重复大文件的 CoW 独立副本提取。
+  - macOS `clonefile(2)` 与 Linux `ioctl(FICLONE)`：用于 `append`/`rm`/`passwd` 的克隆更新（不支持时回退到文件复制），以及解压阶段对重复大文件的 CoW 独立副本提取。
 - **现代安全性、路径规范化与跨平台元数据**
   - 自然的路径规范化：单绝对路径自动锚定父目录，多绝对路径自动剥离最深公共父目录；支持 `-C`、`--keep-parents`、`--strip-components`、`-P` 与 `--git-ignore`。
   - Anti-Tar-Bomb 智能解压目录防护 + 全量前置路径穿越（`..`）与符号链接逃逸校验。

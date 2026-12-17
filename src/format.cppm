@@ -444,6 +444,7 @@ export struct ArchiveIndex {
 
     auto gcount = r.read_u32();
     if (!gcount) return std::unexpected(gcount.error());
+    if (*gcount > r.remaining() / 20) return fail(ErrorCode::FormatError, "Invalid group count");
     idx.groups.reserve(*gcount);
     for (std::uint32_t i = 0; i < *gcount; ++i) {
       auto gid = r.read_u32();
@@ -470,6 +471,7 @@ export struct ArchiveIndex {
 
     auto pcount = r.read_u32();
     if (!pcount) return std::unexpected(pcount.error());
+    if (*pcount > r.remaining() / 78) return fail(ErrorCode::FormatError, "Invalid page count");
     idx.pages.reserve(*pcount);
     for (std::uint32_t i = 0; i < *pcount; ++i) {
       auto pid = r.read_u32();
@@ -499,6 +501,7 @@ export struct ArchiveIndex {
 
     auto ecount = r.read_u32();
     if (!ecount) return std::unexpected(ecount.error());
+    if (*ecount > r.remaining() / 79) return fail(ErrorCode::FormatError, "Invalid entry count");
     idx.entries.reserve(*ecount);
     for (std::uint32_t i = 0; i < *ecount; ++i) {
       auto poff = r.read_u32();
@@ -533,6 +536,7 @@ export struct ArchiveIndex {
       e.platform_meta.btime_ns = e.btime_ns;
       e.platform_meta.symlink_target = e.link_target;
 
+      if (*ex_cnt > r.remaining() / 20) return fail(ErrorCode::FormatError, "Invalid extent count");
       e.extents.reserve(*ex_cnt);
       for (std::uint32_t ei = 0; ei < *ex_cnt; ++ei) {
         auto pid = r.read_u32();
@@ -593,6 +597,7 @@ export struct ArchiveIndex {
           case TlvTag::Xattrs: {
             auto xc = tr.read_u32();
             if (!xc) return std::unexpected(xc.error());
+            if (*xc > tr.remaining() / 12) return fail(ErrorCode::FormatError, "Invalid xattr count");
             e.platform_meta.xattrs.reserve(*xc);
             for (std::uint32_t xi = 0; xi < *xc; ++xi) {
               auto koff = tr.read_u32();

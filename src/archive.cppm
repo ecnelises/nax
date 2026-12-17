@@ -325,11 +325,53 @@ inline Result<ArchiveIndex> decode_framed_index(
   return ArchiveIndex::deserialize(*raw_idx);
 }
 
-export [[nodiscard]] inline Result<OpenArchiveHandle> open_nax_archive_v1(
+inline Result<void> validate_layout(const ArchiveIndex& index, const FileHeader& header,
+                                    std::uint64_t index_offset) {
+  std::unordered_map<std::uint32_t, const PageRecord*> pages;
+  for (std::size_t i = 0; i < index.groups.size(); ++i) {
+    if (index.groups[i].group_id != i) return fail(ErrorCode::FormatError, "Invalid group ID");
+  }
+  for (const auto& p : index.pages) {
+    if (!pages.emplace(p.page_id, &p).second || p.group_id >= index.groups.size() ||
+        p.file_offset < FILE_HEADER_SIZE || p.file_offset > index_offset ||
+        p.stored_size > index_offset - p.file_offset ||
+        ((p.flags & 1U) != 0) != header.has_encrypted_data()) {
+      return fail(ErrorCode::FormatError, std::format("Invalid page record {}", p.page_id));
+    }
+  }
+  std::unordered_set<std::string_view> paths, regular, non_dirs;
+  for (const auto& e : index.entries) {
+    if (e.kind > EntryKind::Hardlink) return fail(ErrorCode::FormatError, "Unknown entry kind");
+    if (!paths.insert(e.path).second) return fail(ErrorCode::FormatError, "Duplicate entry path");
+    if (e.kind != EntryKind::Directory) non_dirs.insert(e.path);
+    if (e.kind != EntryKind::Regular) continue;
+    regular.insert(e.path);
+    auto remaining = e.raw_size;
+    for (const auto& ex : e.extents) {
+      auto it = pages.find(ex.page_id);
+      if (it == pages.end() || ex.offset_in_page > it->second->raw_size ||
+          ex.length > it->second->raw_size - ex.offset_in_page || ex.length > remaining) {
+        return fail(ErrorCode::FormatError, std::format("Invalid extent in '{}'", e.path));
+      }
+      remaining -= ex.length;
+    }
+    if (remaining) return fail(ErrorCode::FormatError, std::format("Incomplete entry '{}'", e.path));
+  }
+  for (const auto& e : index.entries) {
+    for (auto pos = e.path.find('/'); pos != std::string::npos; pos = e.path.find('/', pos + 1)) {
+      if (non_dirs.contains(std::string_view(e.path).substr(0, pos)))
+        return fail(ErrorCode::FormatError, std::format("Non-directory parent of '{}'", e.path));
+    }
+    if (e.kind == EntryKind::Hardlink && !regular.contains(e.link_target))
+      return fail(ErrorCode::FormatError, std::format("Missing hardlink target for '{}'", e.path));
+  }
+  return {};
+}
+
+inline Result<OpenArchiveHandle> open_archive_impl(
     const fs::path& path,
     const std::optional<std::string>& password,
-    bool need_data_key,
-    bool allow_prompt = true) {
+    bool need_data_key, bool allow_prompt, std::optional<Key256> mk) {
   auto rf = RandomAccessFile::open(path, FileOpenMode::ReadOnly);
   if (!rf) return std::unexpected(rf.error());
   auto fsz = rf->size();
@@ -349,7 +391,8 @@ export [[nodiscard]] inline Result<OpenArchiveHandle> open_nax_archive_v1(
   if (!ftr) return std::unexpected(ftr.error());
 
   if (ftr->index_offset < FILE_HEADER_SIZE ||
-      ftr->index_offset + ftr->index_stored_size > *fsz - FILE_FOOTER_SIZE) {
+      ftr->index_offset > *fsz - FILE_FOOTER_SIZE ||
+      ftr->index_stored_size != *fsz - FILE_FOOTER_SIZE - ftr->index_offset) {
     return fail(ErrorCode::FormatError, "Archive footer index bounds are invalid");
   }
 
@@ -362,8 +405,7 @@ export [[nodiscard]] inline Result<OpenArchiveHandle> open_nax_archive_v1(
     return fail(ErrorCode::FormatError, "Archive index checksum mismatch");
   }
 
-  std::optional<Key256> mk;
-  if (hdr->has_encrypted_index() || (need_data_key && hdr->has_encrypted_data())) {
+  if (!mk && (hdr->has_encrypted_index() || (need_data_key && hdr->has_encrypted_data()))) {
     auto key_res = resolve_unlock_key(*hdr, password, "Enter archive password: ", allow_prompt);
     if (!key_res) return std::unexpected(key_res.error());
     mk = *key_res;
@@ -372,6 +414,7 @@ export [[nodiscard]] inline Result<OpenArchiveHandle> open_nax_archive_v1(
   auto idx = decode_framed_index(*hdr, *ftr, stored_idx, mk);
   if (!idx) return std::unexpected(idx.error());
 
+  if (auto r = validate_layout(*idx, *hdr, ftr->index_offset); !r) return std::unexpected(r.error());
   return OpenArchiveHandle{
       .file = std::move(*rf),
       .file_size = *fsz,
@@ -381,6 +424,38 @@ export [[nodiscard]] inline Result<OpenArchiveHandle> open_nax_archive_v1(
       .master_key = mk,
   };
 }
+
+export [[nodiscard]] inline Result<OpenArchiveHandle> open_nax_archive_v1(
+    const fs::path& path, const std::optional<std::string>& password,
+    bool need_data_key, bool allow_prompt = true) {
+  return open_archive_impl(path, password, need_data_key, allow_prompt, std::nullopt);
+}
+
+// Reserve a unique directory on the destination filesystem for unpublished files.
+struct StagingDirectory {
+  fs::path path;
+  Result<void> create(const fs::path& parent) {
+    std::array<std::byte, 16> id{};
+    if (auto r = random_bytes(id); !r) return r;
+    auto candidate = parent / (".nax-" + to_hex(id));
+    std::error_code ec;
+    if (!fs::create_directory(candidate, ec))
+      return fail(ErrorCode::IoError, std::format("Cannot create staging directory: {}", ec.message()));
+    path = std::move(candidate);
+#if !defined(_WIN32)
+    fs::permissions(path, fs::perms::owner_all, ec);
+    if (ec) return fail(ErrorCode::IoError, "Cannot restrict staging directory permissions");
+#endif
+    return {};
+  }
+  ~StagingDirectory() {
+    std::error_code ec;
+    if (!path.empty()) fs::remove_all(path, ec);
+  }
+};
+
+inline Result<ArchiveInfoSummary> check_pending_archive(const fs::path& path, const std::optional<Key256>& key,
+                                          std::size_t threads);
 
 struct CollectedItem {
   fs::path disk_path;
@@ -397,7 +472,21 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
   if (!targets) return std::unexpected(targets.error());
 
   std::vector<CollectedItem> items;
-  std::unordered_set<std::string> seen_paths;
+  std::unordered_map<std::string, fs::path> seen_paths;
+  auto record = [&](const fs::path& disk, const std::string& path, NativeMetadata meta) -> Result<void> {
+    const fs::path root = "restore";
+    auto output = validate_extract_path(path, root, path_opts.preserve_absolute);
+    if (!output) return std::unexpected(output.error());
+    if (meta.kind == EntryKind::Symlink) {
+      auto r = validate_symlink_target(*output, meta.symlink_target, root, path_opts.preserve_absolute);
+      if (!r) return r;
+    }
+    auto [it, fresh] = seen_paths.emplace(path, disk);
+    if (!fresh && it->second != disk)
+      return fail(ErrorCode::InvalidArgument, std::format("Multiple inputs map to '{}'", path));
+    if (fresh) items.push_back(CollectedItem{disk, path, std::move(meta)});
+    return {};
+  };
   struct DevIno {
     std::uint64_t dev;
     std::uint64_t ino;
@@ -430,9 +519,7 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
         }
         auto meta = read_native_metadata(dir_disk, capture_xattrs);
         if (!meta) return std::unexpected(meta.error());
-        if (seen_paths.insert(*ap).second) {
-          items.push_back(CollectedItem{dir_disk, *ap, std::move(*meta)});
-        }
+        if (auto r = record(dir_disk, *ap, std::move(*meta)); !r) return std::unexpected(r.error());
       }
     }
 
@@ -490,16 +577,15 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
             hardlinks.emplace(key, *ap);
           }
         }
-        if (seen_paths.insert(*ap).second) {
-          items.push_back(CollectedItem{child, std::move(*ap), std::move(*meta)});
-        }
+        if (auto r = record(child, *ap, std::move(*meta)); !r) return std::unexpected(r.error());
       }
     }
     return {};
   };
 
   for (const auto& tgt : *targets) {
-    if (should_skip_output(tgt.disk_root)) continue;
+    if (should_skip_output(tgt.disk_root))
+      return fail(ErrorCode::InvalidArgument, "Archive cannot be its own input");
     auto meta = read_native_metadata(tgt.disk_root, capture_xattrs);
     if (!meta) return std::unexpected(meta.error());
     IgnoreMatcher matcher;
@@ -523,9 +609,7 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
           hardlinks.emplace(key, *ap);
         }
       }
-      if (seen_paths.insert(*ap).second) {
-        items.push_back(CollectedItem{tgt.disk_root, std::move(*ap), std::move(*meta)});
-      }
+      if (auto r = record(tgt.disk_root, *ap, std::move(*meta)); !r) return std::unexpected(r.error());
     }
   }
   return items;
@@ -580,6 +664,12 @@ class PagePipelineWriter {
       bool deduplicate,
       std::unordered_map<Sha256Digest, std::vector<ExtentRecord>, Sha256Hash>& dedup_map,
       Sha256Digest& out_content_sha256) {
+    auto rf = RandomAccessFile::open(disk_path, FileOpenMode::ReadOnly);
+    if (!rf) return std::unexpected(rf.error());
+    auto size = rf->size();
+    if (!size) return std::unexpected(size.error());
+    if (*size != file_size)
+      return fail(ErrorCode::IoError, std::format("Input size changed: {}", archive_path));
     if (file_size == 0) {
       out_content_sha256 = sha256({});
       if (progress_) progress_->advance(0, 1, archive_path);
@@ -588,9 +678,6 @@ class PagePipelineWriter {
 
     const GroupRecord& grp = groups_.at(group_id);
     const std::size_t target_psz = std::max<std::size_t>(4096, grp.target_page_size);
-
-    auto rf = RandomAccessFile::open(disk_path, FileOpenMode::ReadOnly);
-    if (!rf) return std::unexpected(rf.error());
 
     // Hash whole file first if large or dedup enabled; for small/medium files (<= target_psz)
     // read once into memory and avoid double reading.
@@ -627,8 +714,8 @@ class PagePipelineWriter {
       return exts;
     }
 
-    // Large file (> target_page_size): compute SHA-256 streaming first to support dedup
-    {
+    // Only deduplication needs a preliminary pass.
+    if (deduplicate) {
       Sha256Hasher hasher;
       std::vector<std::byte> hbuf(1024 * 1024);
       std::uint64_t off = 0;
@@ -641,9 +728,6 @@ class PagePipelineWriter {
         off += chunk;
       }
       out_content_sha256 = hasher.finalize();
-    }
-
-    if (deduplicate) {
       if (auto it = dedup_map.find(out_content_sha256); it != dedup_map.end()) {
         if (progress_) progress_->advance(file_size, 1, archive_path);
         return it->second;
@@ -653,6 +737,7 @@ class PagePipelineWriter {
     // Flush any active partial page for this group so large file gets clean parallel full pages
     if (auto f = flush_active_page(group_id); !f) return std::unexpected(f.error());
 
+    Sha256Hasher packed;
     std::vector<ExtentRecord> exts;
     std::uint64_t off = 0;
     while (off < file_size) {
@@ -666,11 +751,18 @@ class PagePipelineWriter {
 
       const std::uint32_t pid = next_page_id_++;
       exts.push_back(ExtentRecord{pid, 0, slice_sz});
+      packed.update(slice);
       submit_page(pid, group_id, std::move(slice));
       off += slice_sz;
       if (progress_) progress_->advance(slice_sz, (off == file_size) ? 1 : 0, archive_path);
     }
 
+    const auto digest = packed.finalize();
+    size = rf->size();
+    if (!size) return std::unexpected(size.error());
+    if (*size != file_size || (deduplicate && digest != out_content_sha256))
+      return fail(ErrorCode::IoError, std::format("Input changed while packing: {}", archive_path));
+    out_content_sha256 = digest;
     if (deduplicate) dedup_map.emplace(out_content_sha256, exts);
     return exts;
   }
@@ -851,8 +943,9 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
     master_key = mk;
   }
 
-  fs::path tmp_path = archive_path;
-  tmp_path += ".nax.tmp~";
+  StagingDirectory staging;
+  if (auto r = staging.create(archive_path.parent_path()); !r) return std::unexpected(r.error());
+  const auto tmp_path = staging.path / "archive";
   auto out_file = RandomAccessFile::open(tmp_path, FileOpenMode::CreateTruncateReadWrite);
   if (!out_file) return std::unexpected(out_file.error());
 
@@ -956,6 +1049,8 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
   out_file->close();
   progress.finish();
 
+  auto summary = check_pending_archive(tmp_path, master_key, opts.threads);
+  if (!summary) return std::unexpected(summary.error());
   fs::rename(tmp_path, archive_path, ec);
   if (ec) {
     std::error_code rem_ec;
@@ -964,49 +1059,6 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
                                                 tmp_path.string(), archive_path.string(), ec.message()));
   }
 
-  // Compute summary from final index
-  ArchiveInfoSummary summary;
-  summary.version_major = hdr.version_major;
-  summary.version_minor = hdr.version_minor;
-  summary.archive_uuid = hdr.archive_uuid;
-  summary.encrypted_data = hdr.has_encrypted_data();
-  summary.encrypted_index = hdr.has_encrypted_index();
-  summary.kdf_alg = hdr.kdf.alg;
-  summary.kdf_mem_kib = hdr.kdf.mem_kib;
-  summary.kdf_iterations = hdr.kdf.iterations;
-  summary.kdf_lanes = hdr.kdf.lanes;
-  summary.file_size = idx_offset + ftr->index_stored_size + FILE_FOOTER_SIZE;
-  summary.dead_bytes = index.dead_bytes;
-
-  std::unordered_map<std::uint32_t, std::size_t> gslot;
-  for (const auto& g : index.groups) {
-    gslot.emplace(g.group_id, summary.group_stats.size());
-    summary.group_stats.push_back(ArchiveInfoSummary::GroupStat{g, 0, 0, 0});
-  }
-  for (const auto& p : index.pages) {
-    summary.total_page_raw_bytes += p.raw_size;
-    summary.total_page_stored_bytes += p.stored_size;
-    if (auto it = gslot.find(p.group_id); it != gslot.end()) {
-      auto& st = summary.group_stats[it->second];
-      ++st.page_count;
-      st.raw_bytes += p.raw_size;
-      st.stored_bytes += p.stored_size;
-    }
-  }
-  for (const auto& e : index.entries) {
-    switch (e.kind) {
-      case EntryKind::Regular:
-        ++summary.regular_count;
-        summary.logical_raw_bytes += e.raw_size;
-        break;
-      case EntryKind::Directory: ++summary.dir_count; break;
-      case EntryKind::Symlink: ++summary.symlink_count; break;
-      case EntryKind::Hardlink: ++summary.hardlink_count; break;
-    }
-  }
-  if (summary.logical_raw_bytes > summary.total_page_raw_bytes) {
-    summary.dedup_saved_bytes = summary.logical_raw_bytes - summary.total_page_raw_bytes;
-  }
   return summary;
 }
 
@@ -1049,30 +1101,26 @@ inline Result<std::vector<std::byte>> decode_single_page(
   return raw;
 }
 
-export [[nodiscard]] inline Result<ArchiveInfoSummary> inspect_archive(
-    const fs::path& archive_path, const std::optional<std::string>& password, bool allow_prompt = true) {
-  auto h = open_nax_archive_v1(archive_path, password, false, allow_prompt);
-  if (!h) return std::unexpected(h.error());
-
+inline ArchiveInfoSummary summarize_archive(const OpenArchiveHandle& handle) {
   ArchiveInfoSummary summary;
-  summary.version_major = h->header.version_major;
-  summary.version_minor = h->header.version_minor;
-  summary.archive_uuid = h->header.archive_uuid;
-  summary.encrypted_data = h->header.has_encrypted_data();
-  summary.encrypted_index = h->header.has_encrypted_index();
-  summary.kdf_alg = h->header.kdf.alg;
-  summary.kdf_mem_kib = h->header.kdf.mem_kib;
-  summary.kdf_iterations = h->header.kdf.iterations;
-  summary.kdf_lanes = h->header.kdf.lanes;
-  summary.file_size = h->file_size;
-  summary.dead_bytes = h->index.dead_bytes;
+  summary.version_major = handle.header.version_major;
+  summary.version_minor = handle.header.version_minor;
+  summary.archive_uuid = handle.header.archive_uuid;
+  summary.encrypted_data = handle.header.has_encrypted_data();
+  summary.encrypted_index = handle.header.has_encrypted_index();
+  summary.kdf_alg = handle.header.kdf.alg;
+  summary.kdf_mem_kib = handle.header.kdf.mem_kib;
+  summary.kdf_iterations = handle.header.kdf.iterations;
+  summary.kdf_lanes = handle.header.kdf.lanes;
+  summary.file_size = handle.file_size;
+  summary.dead_bytes = handle.index.dead_bytes;
 
   std::unordered_map<std::uint32_t, std::size_t> gslot;
-  for (const auto& g : h->index.groups) {
+  for (const auto& g : handle.index.groups) {
     gslot.emplace(g.group_id, summary.group_stats.size());
     summary.group_stats.push_back(ArchiveInfoSummary::GroupStat{g, 0, 0, 0});
   }
-  for (const auto& p : h->index.pages) {
+  for (const auto& p : handle.index.pages) {
     summary.total_page_raw_bytes += p.raw_size;
     summary.total_page_stored_bytes += p.stored_size;
     if (auto it = gslot.find(p.group_id); it != gslot.end()) {
@@ -1082,7 +1130,7 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> inspect_archive(
       st.stored_bytes += p.stored_size;
     }
   }
-  for (const auto& e : h->index.entries) {
+  for (const auto& e : handle.index.entries) {
     switch (e.kind) {
       case EntryKind::Regular:
         ++summary.regular_count;
@@ -1097,6 +1145,14 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> inspect_archive(
     summary.dedup_saved_bytes = summary.logical_raw_bytes - summary.total_page_raw_bytes;
   }
   return summary;
+}
+
+export [[nodiscard]] inline Result<ArchiveInfoSummary> inspect_archive(
+    const fs::path& archive_path, const std::optional<std::string>& password, bool allow_prompt = true) {
+  auto h = open_nax_archive_v1(archive_path, password, false, allow_prompt);
+  if (!h) return std::unexpected(h.error());
+
+  return summarize_archive(*h);
 }
 
 export [[nodiscard]] inline Result<std::vector<ArchiveEntry>> read_archive_entries_for_list(
@@ -1120,16 +1176,42 @@ export [[nodiscard]] inline Result<std::vector<ArchiveEntry>> read_archive_entri
   return out;
 }
 
+// If the primary name disappears, keep the original bytes under a surviving
+// name and retarget its siblings before dropping or replacing the primary.
+template <typename Changed>
+void retain_hardlinks(ArchiveIndex& index, Changed changed) {
+  std::unordered_map<std::string, const ArchiveEntry*> targets;
+  for (const auto& e : index.entries)
+    if (e.kind == EntryKind::Regular && changed(e.path)) targets.emplace(e.path, &e);
+  for (auto& e : index.entries) {
+    if (e.kind != EntryKind::Hardlink || changed(e.path)) continue;
+    auto it = targets.find(e.link_target);
+    if (it == targets.end()) continue;
+    if (it->second->path == e.link_target) {
+      auto name = e.path;
+      e = *it->second;
+      e.path = std::move(name);
+      it->second = &e;
+    } else {
+      e.link_target = it->second->path;
+    }
+  }
+}
+
 export [[nodiscard]] inline Result<std::size_t> extract_archive(
     const fs::path& archive_path, const ExtractOptions& opts) {
   auto h = open_nax_archive_v1(archive_path, opts.password, true, opts.allow_prompt);
   if (!h) return std::unexpected(h.error());
 
+  // Promote one selected sibling when the original name is filtered out.
+  if (!opts.filters.empty()) {
+    retain_hardlinks(h->index, [&](const auto& name) {
+      return !entry_matches_filters(name, opts.filters);
+    });
+  }
   std::vector<const ArchiveEntry*> selected;
   for (const auto& e : h->index.entries) {
-    if (entry_matches_filters(e.path, opts.filters)) {
-      selected.push_back(&e);
-    }
+    if (entry_matches_filters(e.path, opts.filters)) selected.push_back(&e);
   }
   if (selected.empty()) {
     return 0;
@@ -1156,24 +1238,30 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
   struct PlannedEntry {
     const ArchiveEntry* entry;
     fs::path target_path;
-    fs::path hardlink_target_path;
   };
   std::vector<PlannedEntry> planned;
   planned.reserve(selected.size());
+  std::unordered_set<fs::path> destinations;
   for (const auto* e : selected) {
     auto tp = validate_extract_path(e->path, dest_root, opts.allow_absolute);
     if (!tp) return std::unexpected(tp.error());
-    fs::path hl_tp;
+    std::error_code status_ec;
+    if (!destinations.insert(tp->lexically_normal()).second || fs::equivalent(*tp, archive_path, status_ec))
+      return fail(ErrorCode::InvalidArgument, std::format("Conflicting output '{}'", e->path));
+    for (auto dir = e->kind == EntryKind::Directory ? *tp : tp->parent_path();
+         !dir.empty() && dir != dir.root_path(); dir = dir.parent_path()) {
+      if (fs::is_symlink(fs::symlink_status(dir, status_ec)))
+        return fail(ErrorCode::SecurityViolation, std::format("Symlink in output path '{}'", e->path));
+      if (dir == opts.dest_dir) break;
+    }
+    if (e->kind != EntryKind::Directory && fs::is_directory(fs::symlink_status(*tp, status_ec)))
+      return fail(ErrorCode::InvalidArgument, std::format("Cannot replace directory '{}'", e->path));
     if (e->kind == EntryKind::Symlink) {
       if (auto sv = validate_symlink_target(*tp, e->link_target, dest_root, opts.allow_absolute); !sv) {
         return std::unexpected(sv.error());
       }
-    } else if (e->kind == EntryKind::Hardlink) {
-      auto hp = validate_extract_path(e->link_target, dest_root, opts.allow_absolute);
-      if (!hp) return std::unexpected(hp.error());
-      hl_tp = std::move(*hp);
     }
-    planned.push_back(PlannedEntry{e, std::move(*tp), std::move(hl_tp)});
+    planned.push_back(PlannedEntry{e, std::move(*tp)});
   }
 
   std::error_code ec;
@@ -1182,6 +1270,12 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
     return fail(ErrorCode::IoError, std::format("create_directories '{}': {}", dest_root.string(), ec.message()));
   }
 
+  StagingDirectory staging;
+  if (auto r = staging.create(dest_root); !r) return std::unexpected(r.error());
+  std::vector<fs::path> staged(planned.size());
+  for (std::size_t i = 0; i < planned.size(); ++i)
+    staged[i] = staging.path / std::to_string(i);
+
   // Build page lookup
   std::unordered_map<std::uint32_t, const PageRecord*> page_map;
   for (const auto& p : h->index.pages) {
@@ -1189,6 +1283,7 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
   }
 
   // Create directories first, pre-create empty files & separate dedup-clonable entries
+  std::unordered_map<std::string_view, std::size_t> staged_regular;
   std::unordered_map<Sha256Digest, std::size_t, Sha256Hash> first_regular_idx;
   std::vector<bool> is_cow_clone(planned.size(), false);
   std::vector<std::size_t> cow_source_idx(planned.size(), 0);
@@ -1212,17 +1307,17 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
         return fail(ErrorCode::IoError,
                     std::format("create_directories '{}': {}", planned[i].target_path.string(), ec.message()));
       }
-    } else if (e->kind == EntryKind::Regular) {
+      continue;
+    }
+    const auto parent = planned[i].target_path.parent_path();
+    if (!parent.empty()) {
+      fs::create_directories(parent, ec);
+      if (ec) return fail(ErrorCode::IoError, std::format("create_directories '{}': {}",
+                                                         parent.string(), ec.message()));
+    }
+    if (e->kind == EntryKind::Regular) {
+      staged_regular.emplace(e->path, i);
       total_bytes += e->raw_size;
-      if (planned[i].target_path.has_parent_path()) {
-        fs::create_directories(planned[i].target_path.parent_path(), ec);
-        if (ec) {
-          return fail(ErrorCode::IoError,
-                      std::format("create_directories '{}': {}",
-                                  planned[i].target_path.parent_path().string(), ec.message()));
-        }
-      }
-
       if (opts.cow_dedup_clone && e->raw_size >= 4096) {
         if (auto it = first_regular_idx.find(e->content_sha256); it != first_regular_idx.end()) {
           is_cow_clone[i] = true;
@@ -1232,8 +1327,8 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
         first_regular_idx.emplace(e->content_sha256, i);
       }
 
-      // Pre-create file (also handles 0-byte files cleanly, and allows multi-extent ReadWriteExisting)
-      auto rf = RandomAccessFile::open(planned[i].target_path, FileOpenMode::CreateTruncateReadWrite);
+      // Create each file once, including empty files.
+      auto rf = RandomAccessFile::open(staged[i], FileOpenMode::CreateTruncateReadWrite);
       if (!rf) return std::unexpected(rf.error());
       if (e->extents.size() > 1 && e->raw_size > 0) {
         if (auto tr = rf->truncate(e->raw_size); !tr) return std::unexpected(tr.error());
@@ -1265,7 +1360,7 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
 
   for (auto& [pid, tasks] : page_tasks) {
     const PageRecord* prec = page_map.at(pid);
-    pool.submit([&h, &planned, &head_hints, &hint_mu, &progress, prec, tasks = std::move(tasks)]() -> Result<void> {
+    pool.submit([&h, &planned, &staged, &head_hints, &hint_mu, &progress, prec, tasks = std::move(tasks)]() -> Result<void> {
       auto raw_res = decode_single_page(*h, *prec);
       if (!raw_res) return std::unexpected(raw_res.error());
       const auto& raw = *raw_res;
@@ -1276,10 +1371,8 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
                       std::format("Extent out of bounds in page {}", prec->page_id));
         }
         const auto slice = std::span<const std::byte>(raw.data() + t.page_offset, static_cast<std::size_t>(t.length));
-        const auto& out_path = planned[t.planned_idx].target_path;
-        const bool multi_extent = planned[t.planned_idx].entry->extents.size() > 1;
-        auto wf = RandomAccessFile::open(
-            out_path, multi_extent ? FileOpenMode::ReadWriteExisting : FileOpenMode::CreateTruncateReadWrite);
+        const auto& out_path = staged[t.planned_idx];
+        auto wf = RandomAccessFile::open(out_path, FileOpenMode::ReadWriteExisting);
         if (!wf) return std::unexpected(wf.error());
         if (!slice.empty()) {
           if (auto w = wf->write_at(t.file_offset, slice); !w) return std::unexpected(w.error());
@@ -1304,17 +1397,34 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
     return std::unexpected(*err);
   }
 
-  // Verify multi-extent file SHA-256 checksums
+  // CoW clone deduplicated regular files
+  for (std::size_t i = 0; i < planned.size(); ++i) {
+    if (!is_cow_clone[i]) continue;
+    const std::size_t src_i = cow_source_idx[i];
+    if (auto cr = clone_or_copy_file(staged[src_i], staged[i]); !cr) {
+      progress.finish();
+      return std::unexpected(cr.error());
+    }
+    if (auto it = head_hints.find(src_i); it != head_hints.end()) {
+      head_hints[i] = it->second;
+    }
+    progress.advance(planned[i].entry->raw_size, 1, planned[i].entry->path);
+  }
+
+  // Read back every staged file before replacing any existing destination.
+  std::vector<std::byte> buf(1024 * 1024);
   for (std::size_t i = 0; i < planned.size(); ++i) {
     const auto* e = planned[i].entry;
-    if (e->kind == EntryKind::Regular && !is_cow_clone[i] && e->extents.size() > 1 && e->raw_size > 0) {
-      auto rf = RandomAccessFile::open(planned[i].target_path, FileOpenMode::ReadOnly);
+    if (e->kind == EntryKind::Regular) {
+      auto rf = RandomAccessFile::open(staged[i], FileOpenMode::ReadOnly);
       if (!rf) {
         progress.finish();
         return std::unexpected(rf.error());
       }
       Sha256Hasher hasher;
-      std::vector<std::byte> buf(1024 * 1024);
+      auto size = rf->size();
+      if (!size) return std::unexpected(size.error());
+      if (*size != e->raw_size) return fail(ErrorCode::FormatError, "Extracted file size mismatch");
       std::uint64_t off = 0;
       while (off < e->raw_size) {
         const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), e->raw_size - off));
@@ -1333,44 +1443,27 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
     }
   }
 
-  // CoW clone deduplicated regular files
+  // Build links privately so a failure cannot unlink an existing destination.
   for (std::size_t i = 0; i < planned.size(); ++i) {
-    if (!is_cow_clone[i]) continue;
-    const std::size_t src_i = cow_source_idx[i];
-    if (auto cr = clone_or_copy_file(planned[src_i].target_path, planned[i].target_path); !cr) {
-      progress.finish();
-      return std::unexpected(cr.error());
+    const auto& e = *planned[i].entry;
+    if (e.kind == EntryKind::Symlink) {
+      if (auto r = create_symlink_native(fs::path(e.link_target), staged[i]); !r)
+        return std::unexpected(r.error());
+    } else if (e.kind == EntryKind::Hardlink) {
+      const auto& source = staged[staged_regular.at(e.link_target)];
+      if (auto r = create_hardlink_native(source, staged[i]); !r)
+        return std::unexpected(r.error());
+    } else {
+      continue;
     }
-    if (auto it = head_hints.find(src_i); it != head_hints.end()) {
-      head_hints[i] = it->second;
-    }
-    progress.advance(planned[i].entry->raw_size, 1, planned[i].entry->path);
+    progress.advance(0, 1, e.path);
   }
 
-  // Symlinks & Hardlinks
-  for (const auto& pe : planned) {
-    if (pe.entry->kind == EntryKind::Symlink) {
-      if (pe.target_path.has_parent_path()) {
-        fs::create_directories(pe.target_path.parent_path(), ec);
-      }
-      if (auto r = create_symlink_native(fs::path(pe.entry->link_target), pe.target_path); !r) {
-        progress.finish();
-        return std::unexpected(r.error());
-      }
-      progress.advance(0, 1, pe.entry->path);
-    }
-  }
-  for (const auto& pe : planned) {
-    if (pe.entry->kind == EntryKind::Hardlink) {
-      if (pe.target_path.has_parent_path()) {
-        fs::create_directories(pe.target_path.parent_path(), ec);
-      }
-      if (auto r = create_hardlink_native(pe.hardlink_target_path, pe.target_path); !r) {
-        progress.finish();
-        return std::unexpected(r.error());
-      }
-      progress.advance(0, 1, pe.entry->path);
-    }
+  for (std::size_t i = 0; i < planned.size(); ++i) {
+    if (planned[i].entry->kind == EntryKind::Directory) continue;
+    fs::rename(staged[i], planned[i].target_path, ec);
+    if (ec) return fail(ErrorCode::IoError, std::format("Cannot install '{}': {}",
+                                                       planned[i].entry->path, ec.message()));
   }
 
   // Apply metadata: non-directories first, then directories deepest-first
@@ -1409,31 +1502,65 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
   return planned.size();
 }
 
-export [[nodiscard]] inline Result<VerifyReport> verify_archive(
-    const fs::path& archive_path, const std::optional<std::string>& password,
-    std::size_t threads = 0, bool quiet = false, bool allow_prompt = true) {
-  auto h = open_nax_archive_v1(archive_path, password, true, allow_prompt);
-  if (!h) return std::unexpected(h.error());
-
+inline Result<VerifyReport> verify_contents(const OpenArchiveHandle& archive,
+                                            std::size_t threads, bool quiet) {
   std::uint64_t total_raw = 0;
-  for (const auto& p : h->index.pages) total_raw += p.raw_size;
+  for (const auto& p : archive.index.pages) total_raw += p.raw_size;
 
   const TerminalInfo term = detect_terminal(true);
-  ProgressTracker progress(term, "Verifying", total_raw, h->index.pages.size(), quiet);
+  ProgressTracker progress(term, "Verifying", total_raw, archive.index.pages.size(), quiet);
 
   const std::size_t nthreads = threads == 0
       ? std::max<std::size_t>(1, std::thread::hardware_concurrency())
       : threads;
-  BoundedThreadPool pool(nthreads);
-
   std::unordered_map<std::uint32_t, const PageRecord*> page_map;
-  for (const auto& p : h->index.pages) page_map.emplace(p.page_id, &p);
+  for (const auto& p : archive.index.pages) page_map.emplace(p.page_id, &p);
 
-  for (const auto& p : h->index.pages) {
-    pool.submit([&h, &p, &progress]() -> Result<void> {
-      auto raw = decode_single_page(*h, p);
+  // Hash solid-page slices together. Stream split files in logical order with
+  // at most one decoded page per worker, including after sparse-ID compaction.
+  std::unordered_map<std::uint32_t, std::vector<const ArchiveEntry*>> slices;
+  std::unordered_set<std::uint32_t> streamed;
+  for (const auto& e : archive.index.entries) {
+    if (e.kind != EntryKind::Regular) continue;
+    if (e.extents.empty()) {
+      if (e.content_sha256 != sha256({})) return fail(ErrorCode::FormatError, "Empty file digest mismatch");
+    } else if (e.extents.size() == 1) {
+      slices[e.extents.front().page_id].push_back(&e);
+    } else {
+      for (const auto& ex : e.extents) streamed.insert(ex.page_id);
+    }
+  }
+
+  BoundedThreadPool pool(nthreads);
+  for (const auto& p : archive.index.pages) {
+    if (streamed.contains(p.page_id) && !slices.contains(p.page_id)) continue;
+    pool.submit([&archive, &p, &progress, &slices]() -> Result<void> {
+      auto raw = decode_single_page(archive, p);
       if (!raw) return std::unexpected(raw.error());
+      if (auto it = slices.find(p.page_id); it != slices.end()) {
+        for (const auto* e : it->second) {
+          const auto& ex = e->extents.front();
+          if (sha256(std::span(*raw).subspan(ex.offset_in_page, ex.length)) != e->content_sha256)
+            return fail(ErrorCode::FormatError, std::format("File digest mismatch: {}", e->path));
+        }
+      }
       progress.advance(p.raw_size, 1, std::format("page {}", p.page_id));
+      return {};
+    });
+  }
+  for (const auto& e : archive.index.entries) {
+    if (e.kind != EntryKind::Regular || e.extents.size() < 2) continue;
+    pool.submit([&archive, &e, &progress, &page_map]() -> Result<void> {
+      Sha256Hasher digest;
+      for (const auto& ex : e.extents) {
+        const auto& p = *page_map.at(ex.page_id);
+        auto raw = decode_single_page(archive, p);
+        if (!raw) return std::unexpected(raw.error());
+        digest.update(std::span(*raw).subspan(ex.offset_in_page, ex.length));
+        progress.advance(ex.length, 1, e.path);
+      }
+      if (digest.finalize() != e.content_sha256)
+        return fail(ErrorCode::FormatError, std::format("File digest mismatch: {}", e.path));
       return {};
     });
   }
@@ -1441,33 +1568,29 @@ export [[nodiscard]] inline Result<VerifyReport> verify_archive(
   progress.finish();
   if (auto err = pool.take_error()) return std::unexpected(*err);
 
-  // Verify entry extent references & multi-extent content hashes
-  for (const auto& e : h->index.entries) {
-    if (e.kind != EntryKind::Regular) continue;
-    std::uint64_t sum_len = 0;
-    for (const auto& ex : e.extents) {
-      auto it = page_map.find(ex.page_id);
-      if (it == page_map.end()) {
-        return fail(ErrorCode::FormatError,
-                    std::format("Entry '{}' references missing page {}", e.path, ex.page_id));
-      }
-      if (ex.offset_in_page + ex.length > it->second->raw_size) {
-        return fail(ErrorCode::FormatError,
-                    std::format("Entry '{}' extent exceeds page {} size", e.path, ex.page_id));
-      }
-      sum_len += ex.length;
-    }
-    if (sum_len != e.raw_size) {
-      return fail(ErrorCode::FormatError,
-                  std::format("Entry '{}' extent total {} != raw_size {}", e.path, sum_len, e.raw_size));
-    }
-  }
-
   return VerifyReport{
-      .pages_verified = h->index.pages.size(),
-      .entries_verified = h->index.entries.size(),
+      .pages_verified = archive.index.pages.size(),
+      .entries_verified = archive.index.entries.size(),
       .bytes_verified = total_raw,
   };
+}
+
+export [[nodiscard]] inline Result<VerifyReport> verify_archive(
+    const fs::path& archive_path, const std::optional<std::string>& password,
+    std::size_t threads = 0, bool quiet = false, bool allow_prompt = true) {
+  auto h = open_nax_archive_v1(archive_path, password, true, allow_prompt);
+  if (!h) return std::unexpected(h.error());
+
+  return verify_contents(*h, threads, quiet);
+}
+
+inline Result<ArchiveInfoSummary> check_pending_archive(const fs::path& path, const std::optional<Key256>& key,
+                                          std::size_t threads) {
+  auto h = open_archive_impl(path, std::nullopt, true, false, key);
+  if (!h) return std::unexpected(h.error());
+  auto report = verify_contents(*h, threads, true);
+  if (!report) return std::unexpected(report.error());
+  return summarize_archive(*h);
 }
 
 inline std::uint64_t recompute_dead_bytes(const ArchiveIndex& index) {
@@ -1501,6 +1624,12 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> append_archive(
   auto collected = collect_inputs(inputs, opts.path_opts, skip_opt, opts.capture_xattrs);
   if (!collected) return std::unexpected(collected.error());
 
+  {
+    std::unordered_set<std::string_view> replacements;
+    for (const auto& item : *collected) replacements.insert(item.archive_path);
+    retain_hardlinks(h->index, [&](const auto& name) { return replacements.contains(name); });
+  }
+
   // Close read handle before cloning/modifying
   const FileHeader hdr = h->header;
   const std::uint64_t old_idx_offset = h->footer.index_offset;
@@ -1508,8 +1637,9 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> append_archive(
   std::optional<Key256> master_key = h->master_key;
   h->file.close();
 
-  fs::path tmp_path = archive_path;
-  tmp_path += ".nax.tmp~";
+  StagingDirectory staging;
+  if (auto r = staging.create(archive_path.parent_path()); !r) return std::unexpected(r.error());
+  const auto tmp_path = staging.path / "archive";
   auto cloned = clone_or_copy_file(archive_path, tmp_path, old_idx_offset);
   if (!cloned) return std::unexpected(cloned.error());
 
@@ -1624,12 +1754,13 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> append_archive(
   rw->close();
   progress.finish();
 
+  auto summary = check_pending_archive(tmp_path, master_key, opts.threads);
+  if (!summary) return std::unexpected(summary.error());
   fs::rename(tmp_path, archive_path, ec);
   if (ec) {
-    fs::remove(tmp_path, ec);
     return fail(ErrorCode::IoError, std::format("rename failed: {}", ec.message()));
   }
-  return inspect_archive(archive_path, opts.password);
+  return summary;
 }
 
 export [[nodiscard]] inline Result<std::size_t> remove_entries(
@@ -1640,7 +1771,7 @@ export [[nodiscard]] inline Result<std::size_t> remove_entries(
   if (patterns.empty()) {
     return fail(ErrorCode::InvalidArgument, "No entry paths or patterns specified to remove");
   }
-  auto h = open_nax_archive_v1(archive_path, password, false, allow_prompt);
+  auto h = open_nax_archive_v1(archive_path, password, true, allow_prompt);
   if (!h) return std::unexpected(h.error());
 
   const FileHeader hdr = h->header;
@@ -1649,6 +1780,7 @@ export [[nodiscard]] inline Result<std::size_t> remove_entries(
   std::optional<Key256> master_key = h->master_key;
   h->file.close();
 
+  retain_hardlinks(index, [&](const auto& name) { return entry_matches_filters(name, patterns); });
   std::vector<ArchiveEntry> kept;
   kept.reserve(index.entries.size());
   std::size_t removed_count = 0;
@@ -1666,8 +1798,9 @@ export [[nodiscard]] inline Result<std::size_t> remove_entries(
   index.dead_bytes = recompute_dead_bytes(index);
 
   std::error_code ec;
-  fs::path tmp_path = archive_path;
-  tmp_path += ".nax.tmp~";
+  StagingDirectory staging;
+  if (auto r = staging.create(archive_path.parent_path()); !r) return std::unexpected(r.error());
+  const auto tmp_path = staging.path / "archive";
   auto cloned = clone_or_copy_file(archive_path, tmp_path, old_idx_offset);
   if (!cloned) return std::unexpected(cloned.error());
 
@@ -1689,9 +1822,10 @@ export [[nodiscard]] inline Result<std::size_t> remove_entries(
   }
   rw->close();
 
+  auto summary = check_pending_archive(tmp_path, master_key, 0);
+  if (!summary) return std::unexpected(summary.error());
   fs::rename(tmp_path, archive_path, ec);
   if (ec) {
-    fs::remove(tmp_path, ec);
     return fail(ErrorCode::IoError, std::format("rename failed: {}", ec.message()));
   }
   return removed_count;
@@ -1700,7 +1834,7 @@ export [[nodiscard]] inline Result<std::size_t> remove_entries(
 export [[nodiscard]] inline Result<ArchiveInfoSummary> compact_archive(
     const fs::path& archive_path, const std::optional<std::string>& password,
     bool quiet = false, bool allow_prompt = true) {
-  auto h = open_nax_archive_v1(archive_path, password, false, allow_prompt);
+  auto h = open_nax_archive_v1(archive_path, password, true, allow_prompt);
   if (!h) return std::unexpected(h.error());
 
   std::unordered_set<std::uint32_t> referenced;
@@ -1710,8 +1844,9 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> compact_archive(
     }
   }
 
-  fs::path tmp_path = archive_path;
-  tmp_path += ".nax.tmp~";
+  StagingDirectory staging;
+  if (auto r = staging.create(archive_path.parent_path()); !r) return std::unexpected(r.error());
+  const auto tmp_path = staging.path / "archive";
   auto out = RandomAccessFile::open(tmp_path, FileOpenMode::CreateTruncateReadWrite);
   if (!out) return std::unexpected(out.error());
   std::error_code ec;
@@ -1795,12 +1930,13 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> compact_archive(
   h->file.close();
   progress.finish();
 
+  auto summary = check_pending_archive(tmp_path, h->master_key, 0);
+  if (!summary) return std::unexpected(summary.error());
   fs::rename(tmp_path, archive_path, ec);
   if (ec) {
-    fs::remove(tmp_path, ec);
     return fail(ErrorCode::IoError, std::format("rename failed: {}", ec.message()));
   }
-  return inspect_archive(archive_path, password);
+  return summary;
 }
 
 export [[nodiscard]] inline Result<void> rekey_archive(
@@ -1847,8 +1983,9 @@ export [[nodiscard]] inline Result<void> rekey_archive(
     return std::unexpected(w.error());
   }
 
-  fs::path tmp_path = archive_path;
-  tmp_path += ".nax.tmp~";
+  StagingDirectory staging;
+  if (auto r = staging.create(archive_path.parent_path()); !r) return std::unexpected(r.error());
+  const auto tmp_path = staging.path / "archive";
   auto cloned = clone_or_copy_file(archive_path, tmp_path);
   if (!cloned) return std::unexpected(cloned.error());
 
@@ -1871,9 +2008,12 @@ export [[nodiscard]] inline Result<void> rekey_archive(
   }
   rw->close();
 
+  auto reopened = open_nax_archive_v1(tmp_path, new_pw, true, false);
+  if (!reopened) return std::unexpected(reopened.error());
+  if (reopened->master_key != *mk) return fail(ErrorCode::CryptoError, "Rekey verification failed");
+  reopened->file.close();
   fs::rename(tmp_path, archive_path, ec);
   if (ec) {
-    fs::remove(tmp_path, ec);
     return fail(ErrorCode::IoError, std::format("rename failed: {}", ec.message()));
   }
   return {};
