@@ -6,11 +6,9 @@ All multi-byte integers are encoded in **little-endian** byte order. All paths a
 
 ## 1. Overall File Layout
 
-`nax` uses an **ELF-inspired Group + Paged Solid Frame + Trailing Index + Fixed Footer** layout designed for:
-- Parallel multi-threaded compression/decompression across independent pages
-- $O(1)$ random-access extraction of single files (decompressing only the containing page)
-- Zero-copy `mmap` / CoW alignment on uncompressed `Store` pages
-- Crash-safe, zero-relocation `append`, `rm`, and `passwd` updates via CoW clone + trailing index replacement
+Readers locate the index from the fixed-size footer. Looking up a file
+currently requires decoding the index. Only its referenced pages need
+to be decompressed for a single-file read.
 
 ```text
 +-------------------------------------------------------+ offset 0
@@ -76,7 +74,7 @@ All multi-byte integers are encoded in **little-endian** byte order. All paths a
 ## 4. Authenticated Encryption (AEAD)
 
 - Cipher: **AES-256-GCM** with 96-bit CSPRNG nonces and 128-bit authentication tags appended to ciphertext.
-- Envelope key wrapping allows `nax passwd` to rotate passwords in $O(1)$ by re-wrapping the 32-byte `MasterKey` in the 160-byte `FileHeader`.
+- `passwd` rewraps the 32-byte master key in the header. Staging may still require copying the archive on filesystems without cloning.
 - **Page AAD (33 bytes)**:
   `archive_uuid[16] || u32 group_id || u32 page_id || u8 actual_codec || u64 raw_size`
 - **Index AAD (36 bytes)**:
@@ -101,4 +99,31 @@ Uncompressed `ArchiveIndex` payload:
      - `Tag 2 (BsdFlags)`: `u32 st_flags` (macOS `UF_HIDDEN`, etc.)
      - `Tag 3 (WinAttrs)`: `u32 dwFileAttributes` (`READONLY/HIDDEN/SYSTEM/ARCHIVE`)
      - `Tag 4 (Xattrs)`: `u32 count` + `(u32 key_off, u32 key_len, u32 val_len, u8[val_len])[]`
-     - Unknown TLV tags are safely skipped for forward compatibility.
+     - Unknown TLV tags are length-delimited. See the update rules below.
+
+
+## 6. Compatibility
+
+The archive format version is independent of the CLI version. This reader
+accepts v1.0. A newer minor or major version, nonzero reserved header bytes,
+unknown header or page flags, and unrecognized group categories or codecs
+are unsupported. No new fields were added for these checks.
+
+Unknown entry TLVs can be skipped for reading. An index with unknown TLVs,
+extra bytes in a known TLV or trailing index data cannot be rewritten by
+`append`, `rm` or `compact`. Copying opaque bytes into a rebuilt index could
+invalidate offsets into the string pool.
+
+Group IDs are contiguous from zero. Multiple groups may have the same
+category but different compression levels or page sizes. Page IDs can
+have gaps after compaction. Use the extent's page ID to locate a record.
+
+For unencrypted archives, ignore the KDF and key-wrapping fields. Earlier
+writers can populate them with default values. For encrypted archives use
+the recorded algorithm. Scrypt uses N=32768, r=8, p=1. A writer without
+Argon2id may select Scrypt when wrapping a key. A reader cannot substitute
+one for the other.
+
+See `tests/compatibility.py` in the source tree for a minimal Store
+archive built from these tables and [the build guide](BUILD.md) for
+cross-version checks.

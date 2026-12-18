@@ -6,14 +6,14 @@ function __nax_archives
     __fish_complete_suffix .nax | string match -r -g -- "^(.*(?:$pattern))"
 end
 complete -c nax -f
-for pair in 'c Create' 'd Extract' 'l List' 't Verify' 'a Append' 'rm Remove' 'info Inspect' 'compact Compact' 'passwd Rekey' 'completion Completions'
+for pair in 'c Create' 'd Extract' 'l List' 't Verify' 'a Append' 'rm Remove' 'info Inspect' 'compact Compact' 'cat Read' 'diff Compare' 'capabilities Capabilities' 'passwd Rekey' 'completion Completions'
     set -l parts (string split ' ' $pair)
     complete -c nax -n __fish_use_subcommand -a $parts[1] -d $parts[2]
 end
 complete -c nax -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish'
 complete -c nax -n '__fish_seen_subcommand_from c create compress a append' -F
 complete -c nax -n '__fish_seen_subcommand_from d x extract decompress l ls list' -a '(__nax_archives all)'
-complete -c nax -n '__fish_seen_subcommand_from t verify test info rm remove passwd compact' -a '(__nax_archives native)'
+complete -c nax -n '__fish_seen_subcommand_from t verify test info rm remove passwd compact cat diff' -a '(__nax_archives native)'
 complete -c nax -s h -l help
 complete -c nax -l help-all
 complete -c nax -l password -x
@@ -44,4 +44,11 @@ complete -c nax -n "$files t test verify rm remove compact passwd" -s q -l quiet
 complete -c nax -n '__fish_seen_subcommand_from passwd rekey' -l new-password -x
 complete -c nax -n '__fish_seen_subcommand_from l ls list' -s v -l long
 complete -c nax -n '__fish_seen_subcommand_from l ls list' -l tree
-complete -c nax -n '__fish_seen_subcommand_from l ls list' -l json
+complete -c nax -n 'not __fish_seen_subcommand_from cat' -l json
+complete -c nax -l password-stdin
+complete -c nax -n "$files rm remove" -l dry-run
+complete -c nax -n "$create d x decompress extract" -l no-clobber
+complete -c nax -n '__fish_seen_subcommand_from l ls list' -l jsonl
+complete -c nax -n '__fish_seen_subcommand_from l ls list' -l limit -x
+complete -c nax -n '__fish_seen_subcommand_from l ls list' -l offset -x
+complete -c nax -n '__fish_seen_subcommand_from diff' -a '(__fish_complete_directories)'

@@ -1,5 +1,6 @@
 module;
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -141,9 +142,14 @@ export struct FileHeader {
       return fail(ErrorCode::FormatError, "Truncated NAX header");
     }
 
-    if (*maj != FORMAT_VERSION_MAJOR) {
+    if (*maj != FORMAT_VERSION_MAJOR || *min > FORMAT_VERSION_MINOR) {
       return fail(ErrorCode::Unsupported,
-                  std::format("Unsupported NAX major version {}", *maj));
+                  std::format("Unsupported NAX version {}.{}", *maj, *min));
+    }
+    if ((*flg & ~(ArchiveFlagEncryptedData | ArchiveFlagEncryptedIndex)) != 0 ||
+        std::any_of(data.begin() + 29, data.begin() + 32, [](auto b) { return b != std::byte{}; }) ||
+        std::any_of(data.begin() + 128, data.begin() + 144, [](auto b) { return b != std::byte{}; })) {
+      return fail(ErrorCode::Unsupported, "Unsupported NAX header extension");
     }
 
     h.version_major = *maj;
@@ -289,6 +295,8 @@ export struct ArchiveIndex {
   std::vector<GroupRecord> groups;
   std::vector<PageRecord> pages;
   std::vector<ArchiveEntry> entries;
+  // Opaque TLVs may reference string-pool offsets, which change on serialization.
+  bool has_unknown_metadata = false;
 
   [[nodiscard]] std::vector<std::byte> serialize() const {
     StringPool pool;
@@ -614,13 +622,16 @@ export struct ArchiveIndex {
             break;
           }
           default:
-            break;  // Forward-compatible: skip unknown TLV tags
+            idx.has_unknown_metadata = true;
+            break;
         }
+        if (tr.remaining()) idx.has_unknown_metadata = true;
       }
 
       idx.entries.push_back(std::move(e));
     }
 
+    if (r.remaining()) idx.has_unknown_metadata = true;
     return idx;
   }
 };

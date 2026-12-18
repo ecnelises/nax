@@ -6,6 +6,7 @@ module;
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -195,7 +196,9 @@ export [[nodiscard]] inline Result<std::size_t> extract_legacy_archive(
     } else if (e.kind == EntryKind::Regular) {
       total_bytes += e.raw_size;
     }
+    if (auto r = check_destination(opts, e, *tp); !r) return std::unexpected(r.error());
   }
+  if (opts.preview) return scanned->size();
 
   std::error_code ec;
   fs::create_directories(dest_root, ec);
@@ -243,17 +246,17 @@ export [[nodiscard]] inline Result<std::size_t> extract_legacy_archive(
     }
 
     if (e.kind == EntryKind::Directory) {
-      fs::create_directories(*tp, ec);
+      bool created = fs::create_directories(*tp, ec);
       if (ec) {
         progress.finish();
         return fail(ErrorCode::IoError, std::format("create_directories '{}': {}", tp->string(), ec.message()));
       }
-      deferred_dirs.push_back(DeferredMeta{*tp, e.platform_meta, e.path});
+      if (!opts.no_clobber || created) deferred_dirs.push_back(DeferredMeta{*tp, e.platform_meta, e.path});
       archive_read_data_skip(ar->get());
       progress.advance(0, 1, e.path);
     } else if (e.kind == EntryKind::Symlink) {
       if (tp->has_parent_path()) fs::create_directories(tp->parent_path(), ec);
-      if (auto r = create_symlink_native(fs::path(e.link_target), *tp); !r) {
+      if (auto r = create_symlink_native(fs::path(e.link_target), *tp, false, !opts.no_clobber); !r) {
         progress.finish();
         return std::unexpected(r.error());
       }
@@ -265,7 +268,7 @@ export [[nodiscard]] inline Result<std::size_t> extract_legacy_archive(
       archive_read_data_skip(ar->get());
     } else if (e.kind == EntryKind::Regular) {
       if (tp->has_parent_path()) fs::create_directories(tp->parent_path(), ec);
-      auto wf = RandomAccessFile::open(*tp, FileOpenMode::CreateTruncateReadWrite);
+      auto wf = RandomAccessFile::open(*tp, opts.no_clobber ? FileOpenMode::CreateExclusive : FileOpenMode::CreateTruncateReadWrite);
       if (!wf) {
         progress.finish();
         return std::unexpected(wf.error());
@@ -324,7 +327,7 @@ export [[nodiscard]] inline Result<std::size_t> extract_legacy_archive(
       return fail(ErrorCode::SecurityViolation, "Hardlink path validation failed");
     }
     if (tp->has_parent_path()) fs::create_directories(tp->parent_path(), ec);
-    if (auto r = create_hardlink_native(*hp, *tp); !r) {
+    if (auto r = create_hardlink_native(*hp, *tp, !opts.no_clobber); !r) {
       progress.finish();
       return std::unexpected(r.error());
     }

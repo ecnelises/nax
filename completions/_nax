@@ -3,12 +3,13 @@ _nax() {
     local -a commands opts pack
     commands=('c:Create archive' 'd:Extract files' 'l:List contents' 't:Verify archive'
               'a:Append files' 'rm:Remove entries' 'info:Inspect archive' 'compact:Reclaim space'
+              'cat:Read one file' 'diff:Compare directory' 'capabilities:Describe commands'
               'passwd:Change password' 'completion:Generate shell completion')
     if (( CURRENT == 2 )); then
         _describe command commands
         return
     fi
-    opts=(--help --help-all --password --no-input)
+    opts=(--help --help-all --password --password-stdin --no-input)
     pack=(--level --threads --chdir --git-ignore --quiet --no-smart-group --no-dedup
           --no-xattrs --keep-parents --strip-components --absolute-paths --page-size)
     case $words[CURRENT-1] in
@@ -16,13 +17,18 @@ _nax() {
         -o|--out|--output) case $words[2] in d|x|extract|decompress) _files -/ ;; *) _files ;; esac; return ;;
         -l|--level) compadd -- {0..22}; return ;;
     esac
+    [[ $words[2] == cat ]] || opts+=(--json)
     local kind=nax
     case $words[2] in
         completion) compadd bash zsh fish; return ;;
-        c|create|compress) opts+=($pack --output --force --force-format --encrypt --plaintext-index); kind=file ;;
-        a|append) opts+=($pack); (( CURRENT > 3 )) && kind=file ;;
-        d|x|extract|decompress) opts+=(--chdir --threads --quiet --no-xattrs --no-smart-dir --preserve-permissions --absolute-paths); kind=archive ;;
-        l|ls|list) opts+=(--tree --long --json); kind=archive ;;
+        c|create|compress) opts+=($pack --dry-run --no-clobber --output --force --force-format --encrypt --plaintext-index); kind=file ;;
+        a|append) opts+=($pack --dry-run); (( CURRENT > 3 )) && kind=file ;;
+        d|x|extract|decompress) opts+=(--dry-run --no-clobber --chdir --threads --quiet --no-xattrs --no-smart-dir --preserve-permissions --absolute-paths); kind=archive ;;
+        l|ls|list) opts+=(--tree --long --jsonl --offset --limit); kind=archive ;;
+        rm|remove) opts+=(--dry-run --quiet) ;;
+        diff) if (( CURRENT > 3 )); then _files -/; return; fi ;;
+        cat) ;;
+        capabilities) opts=(--help --json) ;;
         t|test|verify) opts+=(--threads --quiet) ;;
         passwd|rekey) opts+=(--new-password --quiet) ;;
         *) opts+=(--quiet) ;;

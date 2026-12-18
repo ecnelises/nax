@@ -18,6 +18,13 @@
       }
     },
     {
+      "name": "portable",
+      "inherits": "default",
+      "displayName": "macOS standalone LLVM 21 Release",
+      "binaryDir": "${sourceDir}/build/portable",
+      "cacheVariables": { "NAX_MACOS_PORTABLE": "ON", "CMAKE_OSX_DEPLOYMENT_TARGET": "13.3" }
+    },
+    {
       "name": "debug",
       "displayName": "macOS LLVM 21 Debug (Ninja)",
       "generator": "Ninja",
@@ -64,6 +71,7 @@
       "name": "default",
       "configurePreset": "default"
     },
+    { "name": "portable", "configurePreset": "portable" },
     {
       "name": "debug",
       "configurePreset": "debug"
@@ -89,6 +97,7 @@
         "outputOnFailure": true
       }
     },
+    { "name": "portable", "configurePreset": "portable" },
     {
       "name": "debug",
       "configurePreset": "debug",

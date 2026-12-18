@@ -1,12 +1,15 @@
 module;
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -183,8 +186,9 @@ inline void print_entries(
     const std::unordered_map<std::uint32_t, PageRecord>* pages,
     const std::unordered_map<std::uint32_t, GroupRecord>* groups,
     const Style& st) {
-  if (opts.view == ListOptions::View::Json) {
-    std::cout << "[\n";
+  if (opts.view == ListOptions::View::Json || opts.view == ListOptions::View::JsonLines) {
+    const bool lines = opts.view == ListOptions::View::JsonLines;
+    if (!lines) std::cout << "[\n";
     for (std::size_t i = 0; i < entries.size(); ++i) {
       const auto& e = entries[i];
       std::string grp_name;
@@ -202,12 +206,12 @@ inline void print_entries(
                 << "\"mtime_ns\":" << e.mtime_ns << ","
                 << "\"link_target\":\"" << json_escape(e.link_target) << "\","
                 << "\"group\":\"" << json_escape(grp_name) << "\","
-                << "\"sha256\":\"" << (e.kind == EntryKind::Regular ? to_hex(e.content_sha256) : "") << "\""
+                << "\"sha256\":\"" << (pages && e.kind == EntryKind::Regular ? to_hex(e.content_sha256) : "") << "\""
                 << "}";
-      if (i + 1 < entries.size()) std::cout << ",";
+      if (!lines && i + 1 < entries.size()) std::cout << ",";
       std::cout << "\n";
     }
-    std::cout << "]\n";
+    if (!lines) std::cout << "]\n";
     return;
   }
 
@@ -244,7 +248,7 @@ inline void print_entries(
     const std::string mode = format_posix_mode(e);
     const std::string sz = (e.kind == EntryKind::Directory) ? "-" : format_bytes(e.raw_size);
     const std::string mt = format_mtime(e.mtime_ns);
-    const std::string sha_prefix = (e.kind == EntryKind::Regular && e.raw_size > 0)
+    const std::string sha_prefix = (pages && e.kind == EntryKind::Regular && e.raw_size > 0)
                                        ? to_hex(std::span<const std::byte>(e.content_sha256.data(), 4))
                                        : "-";
     std::string extra;
@@ -307,9 +311,9 @@ inline std::string_view canonical_command(std::string_view cmd) {
   return cmd;
 }
 
-inline void print_help(std::string_view cmd = {}, bool all = false) {
+inline void print_help(std::string_view cmd = {}, bool all = false, std::ostream& out = std::cout) {
   if (cmd.empty()) {
-    std::cout << R"(nax — Fast, modern file archiver
+    out << R"(nax — Fast, modern file archiver
 
 Usage
   nax c <input>                  Create <name>.nax
@@ -321,6 +325,8 @@ Usage
 More commands
   a        Append files          rm          Remove entries
   info     Inspect archive       compact     Reclaim space
+  cat      Read one file        diff        Compare a restore directory
+  capabilities  Describe machine-readable commands
   passwd   Change password       completion  Generate shell completions
 
 Examples
@@ -334,12 +340,12 @@ Run 'nax <command> --help' for details or 'nax --version' for the version.
     return;
   }
   if (cmd == "completion") {
-    std::cout << "Usage: nax completion bash|zsh|fish\n";
+    out << "Usage: nax completion bash|zsh|fish\n";
     return;
   }
   const bool pack = cmd == "c" || cmd == "a";
   if (cmd == "c") {
-    std::cout << R"(Usage: nax c <input>
+    out << R"(Usage: nax c <input>
        nax c <inputs...> -o <output>
 
 A single input creates <name>.nax in the current directory.
@@ -347,67 +353,201 @@ A single input creates <name>.nax in the current directory.
   -f, --force            Replace an existing regular file
   -e, --encrypt          Encrypt data and index
 )";
-  } else if (cmd == "a") std::cout << "Usage: nax a <archive.nax> <inputs...>\n";
+  } else if (cmd == "a") out << "Usage: nax a <archive.nax> <inputs...>\n";
   else if (cmd == "d" || cmd == "l") {
-    std::cout << "Usage: nax " << cmd << " <archive> [paths or quoted globs...]\n"
+    out << "Usage: nax " << cmd << " <archive> [paths or quoted globs...]\n"
               << "Accepts .nax, .tar.*, .zip and .7z. Omit paths to select everything.\n";
-    if (cmd == "d") std::cout << R"(Examples
+    if (cmd == "d") out << R"(Examples
   nax d project.nax src/main.cpp
   nax d project.nax src/ 'docs/*.md' -C restored/
 
   -C, --chdir <dir>      Extract here (default: current directory)
 )";
-    else std::cout << "  -v, --long             Show details\n  --tree                 Show tree\n  --json                 Output JSON\n";
-  } else if (cmd == "rm") std::cout << "Usage: nax rm <archive.nax> <paths or quoted globs...>\n";
-  else std::cout << "Usage: nax " << cmd << " <archive.nax>\n";
-  if (pack) std::cout << R"(  -C, --chdir <dir>      Base directory for inputs
+    else out << "  -v, --long             Show details\n  --tree                 Show tree\n  --jsonl                One JSON object per entry\n  --limit N --offset N   Page through matching entries\n";
+  } else if (cmd == "rm") out << "Usage: nax rm <archive.nax> <paths or quoted globs...>\n";
+  else if (cmd == "cat") out << "Usage: nax cat <archive.nax> <exact-path>\n";
+  else if (cmd == "diff") out << "Usage: nax diff <archive.nax> <restore-root>\n";
+  else if (cmd == "capabilities") {
+    out << "Usage: nax capabilities [--json]\n";
+    return;
+  }
+  else out << "Usage: nax " << cmd << " <archive.nax>\n";
+  if (pack) out << R"(  -C, --chdir <dir>      Base directory for inputs
   -l, --level <0..22>    Zstd level (0 stores data)
   --git-ignore           Respect .gitignore and .naxignore
 )";
   if (pack || cmd == "d" || cmd == "t")
-    std::cout << "  -j, --threads <N>      Worker count (default: all cores)\n";
-  if (cmd != "l" && cmd != "info")
-    std::cout << "  -q, --quiet            Suppress progress and summary\n";
-  if (cmd == "passwd") std::cout << "  --new-password <pw>    Set new password\n";
+    out << "  -j, --threads <N>      Worker count (default: all cores)\n";
+  if (cmd != "cat") out << "  --json                 Machine output, no prompts or progress\n";
+  if (pack || cmd == "d" || cmd == "rm") out << "  --dry-run              Preview without writing\n";
+  if (cmd == "c" || cmd == "d") out << "  --no-clobber           Refuse to replace files\n";
+  if (cmd != "l" && cmd != "info" && cmd != "diff" && cmd != "cat")
+    out << "  -q, --quiet            Suppress progress and summary\n";
+  if (cmd == "passwd") out << "  --new-password <pw>    Set new password\n";
   if (!all) {
-    std::cout << "\nRun 'nax " << cmd << " --help-all' for advanced options.\n";
+    out << "\nRun 'nax " << cmd << " --help-all' for advanced options.\n";
     return;
   }
-  if (cmd == "c") std::cout << R"(  --plaintext-index      With -e, leave the index readable
+  if (cmd == "c") out << R"(  --plaintext-index      With -e, leave the index readable
   --force-format         Use the exact -o name, even for legacy suffixes
   Also accepts: nax c <archive.nax> <inputs...>
 )";
-  if (pack) std::cout << R"(  --keep-parents         Keep parent directory components
+  if (pack) out << R"(  --keep-parents         Keep parent directory components
   --strip-components <N> Remove leading path components
   --no-smart-group       Use a single group
   --no-dedup             Disable content deduplication
-  --page-size <size>     Override page size (K, M, G)
+  --page-size <size>     Override page size (K, M, G, minimum 4K)
 )";
-  if (cmd == "d") std::cout << R"(  -o, --output <dir>     Alias for -C
+  if (cmd == "d") out << R"(  -o, --output <dir>     Alias for -C
   --no-smart-dir         Skip multi-root subdirectory
   -p, --preserve-permissions  Restore ownership and privileged bits as root
 )";
-  if (pack || cmd == "d") std::cout << R"(  -P, --absolute-paths   Allow absolute paths and external symlinks
+  if (pack || cmd == "d") out << R"(  -P, --absolute-paths   Allow absolute paths and external symlinks
   --no-xattrs            Skip extended attributes
 )";
-  std::cout << R"(  --password <pw>        Archive password (or NAX_PASSWORD)
+  out << R"(  --password <pw>        Archive password (or NAX_PASSWORD)
+  --password-stdin       Read one password line from stdin
   --no-input             Disable password prompts
 )";
 }
 
+inline Result<std::size_t> parse_number(std::string_view flag, std::string_view value,
+                                        std::size_t max = std::numeric_limits<std::size_t>::max()) {
+  std::size_t n = 0;
+  const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+  if (ec != std::errc{} || end != value.data() + value.size() || n > max)
+    return fail(ErrorCode::InvalidArgument, std::format("Invalid value for {}: '{}'", flag, value));
+  return n;
+}
+
 inline Result<std::uint32_t> parse_byte_size(std::string_view s) {
-  if (s.empty()) return fail(ErrorCode::InvalidArgument, "Empty size argument");
-  std::uint64_t mult = 1;
-  char last = static_cast<char>(std::toupper(static_cast<unsigned char>(s.back())));
-  if (last == 'K') { mult = 1024; s.remove_suffix(1); }
-  else if (last == 'M') { mult = 1024ULL * 1024ULL; s.remove_suffix(1); }
-  else if (last == 'G') { mult = 1024ULL * 1024ULL * 1024ULL; s.remove_suffix(1); }
-  std::uint64_t val = 0;
-  for (char c : s) {
-    if (c < '0' || c > '9') return fail(ErrorCode::InvalidArgument, std::format("Invalid size '{}'", s));
-    val = val * 10 + static_cast<std::uint64_t>(c - '0');
+  std::uint32_t mult = 1;
+  if (s.ends_with('K') || s.ends_with('k')) mult = 1u << 10;
+  if (s.ends_with('M') || s.ends_with('m')) mult = 1u << 20;
+  if (s.ends_with('G') || s.ends_with('g')) mult = 1u << 30;
+  if (mult != 1) s.remove_suffix(1);
+  auto n = parse_number("--page-size", s, std::numeric_limits<std::uint32_t>::max() / mult);
+  if (!n) return std::unexpected(n.error());
+  if (*n * mult < 4096) return fail(ErrorCode::InvalidArgument, "--page-size must be at least 4K");
+  return static_cast<std::uint32_t>(*n * mult);
+}
+
+inline std::string quoted_json(std::string_view s) {
+  return "\"" + json_escape(s) + "\"";
+}
+
+struct CommandSpec {
+  std::string_view name;
+  std::string_view options;
+  bool writes;
+};
+
+constexpr CommandSpec commands[] = {
+    {"c", "--output --force --force-format --encrypt --plaintext-index --dry-run --no-clobber", true},
+    {"a", "--dry-run", true},
+    {"d", "--output --chdir --threads --quiet --no-smart-dir --no-xattrs --absolute-paths --preserve-permissions --dry-run --no-clobber", true},
+    {"l", "--long --tree --jsonl --limit --offset", false},
+    {"t", "--threads --quiet", false},
+    {"rm", "--quiet --dry-run", true},
+    {"compact", "--quiet", true},
+    {"info", "", false},
+    {"passwd", "--new-password --quiet", true},
+    {"diff", "", false},
+    {"cat", "", false},
+    {"completion", "", false},
+    {"capabilities", "", false},
+};
+
+inline void print_spec(const CommandSpec& spec) {
+  std::cout << "{\"command\":" << quoted_json(spec.name) << ",\"writes\":"
+            << (spec.writes ? "true" : "false") << ",\"options\":[";
+  std::string flags(spec.options);
+  if (spec.name == "c" || spec.name == "a")
+    flags += " --chdir --level --threads --quiet --git-ignore --page-size --no-smart-group"
+             " --no-xattrs --no-dedup --absolute-paths --keep-parents --strip-components";
+  if (spec.name != "cat") flags += " --json";
+  if (spec.name != "completion" && spec.name != "capabilities")
+    flags += " --password --password-stdin --no-input";
+  std::istringstream words(flags);
+  bool first = true;
+  for (std::string flag; words >> flag;) {
+    if (!first) std::cout << ',';
+    std::cout << quoted_json(flag);
+    first = false;
   }
-  return static_cast<std::uint32_t>(val * mult);
+  std::cout << "]}";
+}
+
+inline void print_capabilities() {
+  std::cout << "{\"schema\":1,\"ok\":true,\"version\":" << quoted_json(NAX_VERSION)
+            << ",\"formats\":{\"write\":[\"nax\"],\"read\":[\"nax\",\"libarchive\"]},\"commands\":[";
+  bool first = true;
+  for (const auto& spec : commands) {
+    if (!first) std::cout << ',';
+    print_spec(spec);
+    first = false;
+  }
+  std::cout << "]}\n";
+}
+
+inline void start_result(std::string_view cmd, const fs::path& archive) {
+  std::cout << "{\"schema\":1,\"ok\":true,\"command\":" << quoted_json(cmd)
+            << ",\"archive\":" << quoted_json(archive.string());
+}
+
+inline void print_summary_json(std::string_view cmd, const fs::path& archive, const ArchiveInfoSummary& s) {
+  start_result(cmd, archive);
+  std::cout << ",\"entries\":" << (s.regular_count + s.dir_count + s.symlink_count + s.hardlink_count)
+            << ",\"files\":" << s.regular_count << ",\"original_bytes\":" << s.logical_raw_bytes
+            << ",\"archive_bytes\":" << s.file_size << ",\"dead_bytes\":" << s.dead_bytes
+            << ",\"dedup_saved_bytes\":" << s.dedup_saved_bytes
+            << ",\"encrypted\":" << (s.encrypted_data ? "true" : "false")
+            << ",\"encrypted_index\":" << (s.encrypted_index ? "true" : "false")
+            << ",\"verified\":" << (cmd == "info" ? "false" : "true") << "}\n";
+}
+
+inline int print_changes(std::string_view cmd, const fs::path& archive, const OperationPlan& plan, bool json) {
+  if (json) {
+    start_result(cmd, archive);
+    if (cmd == "diff") std::cout << ",\"identical\":" << (plan.items.empty() ? "true" : "false");
+    else std::cout << ",\"dry_run\":true,\"bytes\":" << plan.bytes;
+    if (cmd == "c") std::cout << ",\"output_exists\":" << (plan.output_exists ? "true" : "false");
+    std::cout << ",\"items\":[";
+  } else if (cmd != "diff") {
+    std::cout << "Dry run: " << archive.string() << (plan.output_exists ? " (exists)" : "")
+              << ", " << plan.bytes << " bytes\n";
+  }
+  bool first = true;
+  for (const auto& item : plan.items) {
+    if (json) {
+      if (!first) std::cout << ',';
+      std::cout << "{\"path\":" << quoted_json(item.path) << ",\"action\":" << quoted_json(item.action);
+      if (!item.target.empty()) std::cout << ",\"disk_path\":" << quoted_json(item.target);
+      std::cout << '}';
+    } else {
+      std::cout << item.action << '\t' << item.path;
+      if (!item.target.empty()) std::cout << '\t' << item.target;
+      std::cout << '\n';
+    }
+    first = false;
+  }
+  if (json) std::cout << "]}\n";
+  return 0;
+}
+
+// Recognize machine mode even for errors preceding --json. Skip option values
+// so passwords, filenames and everything after -- retain their literal meaning.
+inline bool machine_output(int argc, char** argv) {
+  for (int i = 2; i < argc; ++i) {
+    std::string_view arg = argv[i];
+    if (arg == "--") break;
+    if (arg == "--json" || arg == "--jsonl") return true;
+    if (arg == "-C" || arg == "--chdir" || arg == "-o" || arg == "--out" || arg == "--output" ||
+        arg == "--strip-components" || arg == "-l" || arg == "--level" || arg == "--page-size" ||
+        arg == "--password" || arg == "--new-password" || arg == "-j" || arg == "--threads" ||
+        arg == "--limit" || arg == "--offset") ++i;
+  }
+  return false;
 }
 
 export [[nodiscard]] inline int run_cli(int argc, char** argv) {
@@ -416,43 +556,78 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
   const TerminalInfo err_term = detect_terminal(true);
   const Style err_style(err_term.color_enabled);
 
+  const bool json = machine_output(argc, argv);
   auto report_err = [&](const Error& e) -> int {
-    std::cerr << err_style.red("error") << " [" << error_code_name(e.code) << "]: "
-              << e.message << '\n';
-    return 1;
+    if (json) {
+      std::cerr << "{\"schema\":1,\"ok\":false,\"error\":{\"code\":" << quoted_json(error_code_name(e.code))
+                << ",\"message\":" << quoted_json(e.message) << "}}\n";
+    } else {
+      std::cerr << err_style.red("error") << " [" << error_code_name(e.code) << "]: " << e.message << '\n';
+    }
+    return static_cast<int>(e.code);
   };
-
+  auto invalid = [&](std::string message) {
+    return report_err(make_error(ErrorCode::InvalidArgument, std::move(message)));
+  };
+  auto help = [&](std::string_view name, bool all) {
+    if (!json) {
+      print_help(name, all);
+      return 0;
+    }
+    if (name.empty()) {
+      print_capabilities();
+      return 0;
+    }
+    for (const auto& spec : commands) {
+      if (spec.name != name) continue;
+      std::ostringstream text;
+      print_help(name, true, text);
+      std::cout << "{\"schema\":1,\"ok\":true,\"help\":" << quoted_json(text.str()) << ",\"spec\":";
+      print_spec(spec);
+      std::cout << "}\n";
+      return 0;
+    }
+    return invalid("Unknown help topic");
+  };
   if (argc < 2) {
     print_help();
-    return 1;
+    return static_cast<int>(ErrorCode::InvalidArgument);
   }
 
   const auto cmd = canonical_command(argv[1]);
   if (cmd == "-h" || cmd == "--help" || cmd == "help") {
-    print_help(argc > 2 ? canonical_command(argv[2]) : std::string_view{});
-    return 0;
+    std::string_view topic;
+    for (int i = 2; i < argc; ++i)
+      if (std::string_view(argv[i]) != "--json") topic = canonical_command(argv[i]);
+    return help(topic, false);
   }
   if (cmd == "-V" || cmd == "--version" || cmd == "version") {
-    std::cout << "nax " << NAX_VERSION << '\n';
+    if (json) std::cout << "{\"schema\":1,\"ok\":true,\"version\":" << quoted_json(NAX_VERSION) << "}\n";
+    else std::cout << "nax " << NAX_VERSION << '\n';
     return 0;
   }
-
+  if (cmd == "capabilities" && (argc == 2 || (argc == 3 && std::string_view(argv[2]) == "--json"))) {
+    print_capabilities();
+    return 0;
+  }
   if (cmd == "completion") {
-    if (argc == 3) {
+    if (argc == 3 || (argc == 4 && std::string_view(argv[3]) == "--json")) {
       std::string_view shell = argv[2];
-      if (shell == "-h" || shell == "--help") {
-        print_help(cmd);
-        return 0;
-      }
+      if (shell == "-h" || shell == "--help") return help(cmd, false);
       auto script = completion_script(shell);
       if (!script.empty()) {
-        std::cout << script;
+        if (json) std::cout << "{\"schema\":1,\"ok\":true,\"script\":" << quoted_json(script) << "}\n";
+        else std::cout << script;
         return 0;
       }
     }
-    return report_err(make_error(ErrorCode::InvalidArgument, "Usage: nax completion bash|zsh|fish"));
+    return invalid("Usage: nax completion bash|zsh|fish");
   }
 
+  bool dry_run = false, no_clobber = false, password_stdin = false;
+  bool lines = false, array = false, human_view = false;
+  std::size_t offset = 0, limit = std::numeric_limits<std::size_t>::max();
+  OperationPlan plan;
   std::optional<fs::path> output;
   bool positional_only = false;
   CreateOptions copts;
@@ -475,8 +650,21 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     } else if (arg == "--") {
       positional_only = true;
     } else if (arg == "-h" || arg == "--help" || arg == "--help-all") {
-      print_help(cmd, arg == "--help-all");
-      return 0;
+      return help(cmd, arg == "--help-all");
+    } else if (arg == "--password-stdin") {
+      password_stdin = true;
+    } else if (arg == "--dry-run") {
+      dry_run = true;
+    } else if (arg == "--no-clobber") {
+      no_clobber = true;
+    } else if (arg == "--limit" || arg == "--offset") {
+      if (cmd != "l") return invalid("--limit and --offset require list");
+      auto v = need_val(arg);
+      if (!v) return report_err(v.error());
+      auto n = parse_number(arg, *v);
+      if (!n) return report_err(n.error());
+      if (arg == "--limit") limit = *n;
+      else offset = *n;
     } else if (arg == "-C" || arg == "--chdir") {
       auto v = need_val(arg);
       if (!v) return report_err(v.error());
@@ -504,7 +692,9 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     } else if (arg == "--strip-components") {
       auto v = need_val(arg);
       if (!v) return report_err(v.error());
-      copts.path_opts.strip_components = static_cast<std::size_t>(std::stoull(*v));
+      auto n = parse_number(arg, *v);
+      if (!n) return report_err(n.error());
+      copts.path_opts.strip_components = *n;
     } else if (arg == "-P" || arg == "--absolute-paths") {
       copts.path_opts.preserve_absolute = true;
       eopts.allow_absolute = true;
@@ -524,7 +714,9 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     } else if (arg == "-l" || arg == "--level") {
       auto v = need_val(arg);
       if (!v) return report_err(v.error());
-      copts.level_override = static_cast<std::int16_t>(std::stoi(*v));
+      auto n = parse_number(arg, *v, 22);
+      if (!n) return report_err(n.error());
+      copts.level_override = static_cast<std::int16_t>(*n);
     } else if (arg == "--page-size") {
       auto v = need_val(arg);
       if (!v) return report_err(v.error());
@@ -548,19 +740,26 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     } else if (arg == "-j" || arg == "--threads") {
       auto v = need_val(arg);
       if (!v) return report_err(v.error());
-      const std::size_t n = static_cast<std::size_t>(std::stoull(*v));
-      copts.threads = n;
-      eopts.threads = n;
+      auto n = parse_number(arg, *v);
+      if (!n) return report_err(n.error());
+      copts.threads = *n;
+      eopts.threads = *n;
     } else if (arg == "-q" || arg == "--quiet") {
       quiet = true;
       copts.quiet = true;
       eopts.quiet = true;
     } else if (arg == "--long" || arg == "-v") {
+      human_view = true;
       lopts.view = ListOptions::View::Long;
     } else if (arg == "--tree") {
+      human_view = true;
       lopts.view = ListOptions::View::Tree;
     } else if (arg == "--json") {
+      array = true;
       lopts.view = ListOptions::View::Json;
+    } else if (arg == "--jsonl") {
+      lines = true;
+      lopts.view = ListOptions::View::JsonLines;
     } else if (arg == "--force-format") {
       force_format = true;
     } else if (arg == "--no-input") {
@@ -572,6 +771,36 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     } else {
       positionals.emplace_back(arg);
     }
+  }
+
+  if (dry_run && cmd != "c" && cmd != "d" && cmd != "a" && cmd != "rm")
+    return invalid("--dry-run requires create, extract, append or rm");
+  if (no_clobber && (copts.overwrite || (cmd != "c" && cmd != "d")))
+    return invalid("--no-clobber requires create or extract without --force");
+  if ((lines && (cmd != "l" || array)) || (json && (human_view || cmd == "cat")))
+    return invalid("Incompatible output options");
+  if (password_stdin) {
+    if (copts.password) return invalid("Choose either --password or --password-stdin");
+    std::string password;
+    if (!std::getline(std::cin, password) || password.empty())
+      return report_err(make_error(ErrorCode::PasswordRequired, "Expected a password line on stdin"));
+    copts.password = eopts.password = lopts.password = password;
+  }
+  if (json || password_stdin) copts.allow_prompt = eopts.allow_prompt = lopts.allow_prompt = false;
+  if (json) quiet = copts.quiet = eopts.quiet = true;
+  if (dry_run) copts.preview = eopts.preview = &plan;
+  eopts.no_clobber = no_clobber;
+
+  if (cmd == "cat" || cmd == "diff") {
+    if (positionals.size() != 2) return invalid("Expected an archive and a member or directory");
+    if (cmd == "cat") {
+      binary_stdout();
+      auto r = stream_member(positionals[0], positionals[1], lopts, std::cout);
+      return r ? 0 : report_err(r.error());
+    }
+    auto r = diff_archive(positionals[0], positionals[1], lopts);
+    if (!r) return report_err(r.error());
+    return print_changes(cmd, positionals[0], *r, json);
   }
 
   if (cmd == "c") {
@@ -605,7 +834,9 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
 
     auto res = create_archive(archive_path, inputs, copts);
     if (!res) return report_err(res.error());
-    if (!quiet) {
+    if (dry_run) return print_changes(cmd, archive_path, plan, json);
+    if (json) print_summary_json(cmd, archive_path, *res);
+    else if (!quiet) {
       std::cout << out_style.green("Created ") << archive_path.string()
                 << std::format(" ({} entries, {} -> {}, ratio {})\n",
                                res->regular_count + res->dir_count + res->symlink_count + res->hardlink_count,
@@ -629,7 +860,12 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     if (!res) return report_err(res.error());
     if (!eopts.filters.empty() && *res == 0)
       return report_err(make_error(ErrorCode::NotFound, "No entries matched. Use 'nax l' to check archive paths."));
-    if (!quiet) {
+    if (dry_run) return print_changes(cmd, archive_path, plan, json);
+    if (json) {
+      start_result(cmd, archive_path);
+      std::cout << ",\"entries\":" << *res;
+      std::cout << "}\n";
+    } else if (!quiet) {
       std::cout << out_style.green("Extracted ") << *res << " entries from "
                 << archive_path.string() << '\n';
     }
@@ -643,16 +879,20 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     const fs::path archive_path(positionals[0]);
     for (std::size_t i = 1; i < positionals.size(); ++i) lopts.filters.push_back(positionals[i]);
 
+    auto page = [&](const std::vector<ArchiveEntry>& entries) {
+      auto rest = std::span(entries).subspan(std::min(offset, entries.size()));
+      return rest.first(std::min(limit, rest.size()));
+    };
     if (is_nax_archive_file(archive_path)) {
       std::unordered_map<std::uint32_t, PageRecord> pages;
       std::unordered_map<std::uint32_t, GroupRecord> groups;
       auto entries = read_archive_entries_for_list(archive_path, lopts, &pages, &groups);
       if (!entries) return report_err(entries.error());
-      print_entries(*entries, lopts, &pages, &groups, out_style);
+      print_entries(page(*entries), lopts, &pages, &groups, out_style);
     } else {
       auto entries = list_legacy_archive(archive_path, lopts.filters);
       if (!entries) return report_err(entries.error());
-      print_entries(*entries, lopts, nullptr, nullptr, out_style);
+      print_entries(page(*entries), lopts, nullptr, nullptr, out_style);
     }
     return 0;
   }
@@ -666,7 +906,9 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     for (std::size_t i = 1; i < positionals.size(); ++i) inputs.emplace_back(positionals[i]);
     auto res = append_archive(archive_path, inputs, copts);
     if (!res) return report_err(res.error());
-    if (!quiet) {
+    if (dry_run) return print_changes(cmd, archive_path, plan, json);
+    if (json) print_summary_json(cmd, archive_path, *res);
+    else if (!quiet) {
       std::cout << out_style.green("Appended ") << "to " << archive_path.string()
                 << std::format(" (now {} files, archive size {})\n",
                                res->regular_count, format_bytes(res->file_size));
@@ -680,9 +922,14 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     }
     const fs::path archive_path(positionals[0]);
     std::vector<std::string> patterns(positionals.begin() + 1, positionals.end());
-    auto res = remove_entries(archive_path, patterns, copts.password, copts.allow_prompt);
+    auto res = remove_entries(archive_path, patterns, copts.password, copts.allow_prompt, copts.preview);
     if (!res) return report_err(res.error());
-    if (!quiet) {
+    if (dry_run) return print_changes(cmd, archive_path, plan, json);
+    if (json) {
+      start_result(cmd, archive_path);
+      std::cout << ",\"entries\":" << *res;
+      std::cout << "}\n";
+    } else if (!quiet) {
       std::cout << out_style.green("Removed ") << *res << " entries from "
                 << archive_path.string() << '\n';
     }
@@ -696,7 +943,8 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     const fs::path archive_path(positionals[0]);
     auto res = inspect_archive(archive_path, lopts.password, lopts.allow_prompt);
     if (!res) return report_err(res.error());
-    print_info_summary(*res, archive_path, out_style);
+    if (json) print_summary_json(cmd, archive_path, *res);
+    else print_info_summary(*res, archive_path, out_style);
     return 0;
   }
 
@@ -707,7 +955,12 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     const fs::path archive_path(positionals[0]);
     auto res = verify_archive(archive_path, copts.password, copts.threads, quiet, copts.allow_prompt);
     if (!res) return report_err(res.error());
-    if (!quiet) {
+    if (json) {
+      start_result(cmd, archive_path);
+      std::cout << ",\"verified\":true,\"pages\":" << res->pages_verified
+                << ",\"entries\":" << res->entries_verified << ",\"bytes\":" << res->bytes_verified;
+      std::cout << "}\n";
+    } else if (!quiet) {
       std::cout << out_style.green("Verified OK: ")
                 << std::format("{} pages, {} entries ({})\n",
                                res->pages_verified, res->entries_verified,
@@ -723,7 +976,8 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     const fs::path archive_path(positionals[0]);
     auto res = compact_archive(archive_path, copts.password, quiet, copts.allow_prompt);
     if (!res) return report_err(res.error());
-    if (!quiet) {
+    if (json) print_summary_json(cmd, archive_path, *res);
+    else if (!quiet) {
       std::cout << out_style.green("Compacted ") << archive_path.string()
                 << std::format(" (size {}, dead space 0 B)\n", format_bytes(res->file_size));
     }
@@ -737,7 +991,10 @@ export [[nodiscard]] inline int run_cli(int argc, char** argv) {
     const fs::path archive_path(positionals[0]);
     auto res = rekey_archive(archive_path, copts.password, new_password, copts.allow_prompt);
     if (!res) return report_err(res.error());
-    if (!quiet) {
+    if (json) {
+      start_result(cmd, archive_path);
+      std::cout << "}\n";
+    } else if (!quiet) {
       std::cout << out_style.green("Updated password for ") << archive_path.string() << '\n';
     }
     return 0;

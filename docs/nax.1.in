@@ -1,0 +1,256 @@
+.TH NAX 1 "December 18, 2026" "nax @PROJECT_VERSION@" "User Commands"
+.SH NAME
+nax \- create, inspect, update and extract file archives
+.SH SYNOPSIS
+.B nax c
+.RI [ options ] " input" ...
+.RB [ \-o " output" ]
+.br
+.B nax d
+.RI [ options ] " archive" " " [ path ...]
+.br
+.B nax l
+.RI [ options ] " archive" " " [ path ...]
+.br
+.B nax a
+.RI [ options ] " archive input" ...
+.br
+.B nax rm
+.I archive path
+.RI [ path ...]
+.br
+.B nax
+.RB { t | info | compact | passwd }
+.RI [ options ] " archive"
+.br
+.B nax cat
+.I archive member
+.br
+.B nax diff
+.I archive directory
+.br
+.B nax capabilities
+.RB [ \-\-json ]
+.br
+.B nax completion
+.RB { bash | zsh | fish }
+.SH DESCRIPTION
+.B nax
+writes NAX archives with content deduplication, per-group compression
+and optional encryption.
+It can also list and extract legacy formats supported by libarchive,
+including tar, zip and 7z.
+Use
+.B \-\-
+before file names beginning with a dash.
+.SH COMMANDS
+.TP
+.B c, create, compress
+Create an archive in the current directory.
+A single input defaults to its basename with
+.B .nax
+appended.
+For multiple inputs, specify
+.BR \-o .
+An output ending in .nax may also precede the inputs.
+.TP
+.B d, x, extract, decompress
+Extract all entries or select files, directory prefixes or quoted glob patterns.
+Use an empty destination because existing files may be replaced.
+By default, multiple top-level entries can be placed in a new subdirectory.
+.TP
+.B l, list, ls
+List entries.
+Use
+.BR \-v " or " \-\-long
+for details,
+.B \-\-tree
+for a tree view or
+.B \-\-json
+for a JSON array.
+.TP
+.B t, verify, test
+Check page integrity and regular file digests.
+This command cannot repair damage.
+.TP
+.B a, append
+Add inputs to an existing NAX archive.
+.TP
+.B rm, remove
+Remove matching entries.
+Quote glob patterns to prevent shell expansion.
+.TP
+.B compact, gc
+Rewrite the archive to reclaim unused space.
+.TP
+.B info
+Show archive statistics, compression groups and fragmentation.
+.TP
+.B passwd, rekey
+Change the password wrapping the master key.
+Run verify separately to check the data.
+.TP
+.B cat
+Stream a regular file or hard link by exact NAX member name to stdout.
+Discard partial output if the final digest check fails.
+.TP
+.B diff
+Compare a NAX index with a restore directory by relative path, file type,
+size, SHA-256 and link target.
+Added and removed paths describe the directory relative to the archive.
+A successful comparison exits zero even if differences are found.
+.TP
+.B capabilities
+Describe supported commands and options in JSON.
+Use
+.B nax help extract \-\-json
+for one command.
+.TP
+.B completion
+Write a shell completion script to standard output.
+.SH OPTIONS
+.TP
+.B \-\-json
+Disable prompting and progress.
+Write a versioned object to stdout on success or stderr on error.
+Listing uses a JSON array on success.
+The cat command uses raw output only.
+.TP
+.B \-\-jsonl
+List one JSON object per line.
+.TP
+.BI "\-\-offset " N
+Skip the first N matches when listing.
+.TP
+.BI "\-\-limit " N
+List at most N matches after the offset.
+.TP
+.B \-\-dry\-run
+Preview creation, append, extraction or removal without writing.
+Byte totals for packing and extraction count regular file contents.
+A preview does not check free space, reserve names or verify payloads.
+.TP
+.B \-\-no\-clobber
+Refuse to replace files during creation (the default) or extraction.
+Existing directories are merged.
+.TP
+.B \-\-password\-stdin
+Read one password line from standard input and disable prompting.
+.TP
+.BR \-h ", " \-\-help
+Show help.
+Use a command followed by
+.B \-\-help\-all
+for its advanced options.
+.TP
+.BR \-V ", " \-\-version
+Print the program version.
+.TP
+.BR \-q ", " \-\-quiet
+Suppress progress and summaries.
+.TP
+.BR \-j ", " "\-\-threads " \fIN\fR
+Set worker count (zero uses the hardware concurrency).
+.TP
+.BR \-C ", " "\-\-chdir " \fIdir\fR
+Set the input base for creation or append, or the extraction destination.
+.TP
+.BR \-o ", " "\-\-output " \fIname\fR
+Set the archive name for creation or the directory for extraction.
+Creation adds .nax when needed and rejects legacy suffixes unless
+.B \-\-force\-format
+is given to use the exact name.
+.TP
+.BR \-f ", " \-\-force
+Allow creation to replace an existing regular file.
+.TP
+.BR \-l ", " "\-\-level " \fIN\fR
+Use Zstandard level 1 through 22 or zero for uncompressed storage.
+.TP
+.BI "\-\-page\-size " size
+Set page size in bytes (minimum 4096).
+The suffixes K, M and G denote powers of 1024.
+.TP
+.B \-\-git\-ignore
+Respect .gitignore and .naxignore when collecting inputs.
+.TP
+.B \-\-keep\-parents
+Keep parent directory components.
+.TP
+.BI "\-\-strip\-components " N
+Remove leading components from input paths when packing.
+.TP
+.B \-\-no\-smart\-group
+Use a single group when packing.
+.TP
+.B \-\-no\-dedup
+Disable content deduplication when packing.
+.TP
+.B \-\-no\-smart\-dir
+Skip automatic creation of a subdirectory for multiple roots.
+.TP
+.B \-\-no\-xattrs
+Skip extended attributes.
+.TP
+.BR \-p ", " \-\-preserve\-permissions
+Restore ownership and privileged permission bits when extracting as root.
+.TP
+.BR \-P ", " \-\-absolute\-paths
+Allow absolute paths and external symbolic links.
+Use only with trusted data.
+.TP
+.BR \-e ", " \-\-encrypt
+Encrypt data and index during creation.
+.B \-\-plaintext\-index
+leaves the index, including file names, readable.
+.TP
+.BI "\-\-password " password
+Supply the archive password.
+Prefer interactive prompts because command arguments may be visible to others.
+.TP
+.BI "\-\-new\-password " password
+Supply the replacement password for passwd.
+.TP
+.B \-\-no\-input
+Disable password prompts.
+.SH ENVIRONMENT
+.TP
+.B NAX_PASSWORD
+Archive password for unattended use.
+.TP
+.B NO_COLOR
+Disable color output.
+.SH EXIT STATUS
+Zero on success.
+Errors use the following codes:
+.nf
+ 1  I/O error
+ 2  Invalid format
+ 3  Cryptography error
+ 4  Authentication failed
+ 5  Password required
+ 6  Codec error
+ 7  Security violation
+ 8  Invalid arguments
+ 9  Legacy archive error
+10  Not found
+11  Unsupported operation
+.fi
+.SH EXAMPLES
+.nf
+nax c src docs \-o project
+nax t project.nax \-\-json
+nax cat project.nax src/main.cpp
+nax d project.nax \-\-dry\-run \-\-json
+nax l project.nax \-\-json
+nax d project.nax 'src/*.cpp' \-C restored
+nax a project.nax README.md
+nax rm project.nax 'docs/*'
+nax compact project.nax
+.fi
+.SH CAVEATS
+Extraction installs files individually.
+An error can leave a partially updated destination.
+.SH SEE ALSO
+.BR tar (1),
+.BR zstd (1)

@@ -29,6 +29,8 @@ module;
 #  endif
 #  include <windows.h>
 #  include <io.h>
+#  include <fcntl.h>
+#  include <cstdio>
 #else
 #  include <cerrno>
 #  include <fcntl.h>
@@ -135,6 +137,7 @@ inline Error win32_error(ErrorCode code, std::string_view context, DWORD err = G
 export enum class FileOpenMode {
   ReadOnly,
   CreateTruncateReadWrite,
+  CreateExclusive,
   ReadWriteExisting,
 };
 
@@ -172,9 +175,9 @@ export class RandomAccessFile {
 #if defined(_WIN32)
     DWORD access = GENERIC_READ;
     DWORD disp = OPEN_EXISTING;
-    if (mode == FileOpenMode::CreateTruncateReadWrite) {
+    if (mode == FileOpenMode::CreateTruncateReadWrite || mode == FileOpenMode::CreateExclusive) {
       access = GENERIC_READ | GENERIC_WRITE;
-      disp = CREATE_ALWAYS;
+      disp = mode == FileOpenMode::CreateExclusive ? CREATE_NEW : CREATE_ALWAYS;
     } else if (mode == FileOpenMode::ReadWriteExisting) {
       access = GENERIC_READ | GENERIC_WRITE;
       disp = OPEN_EXISTING;
@@ -187,8 +190,8 @@ export class RandomAccessFile {
     f.handle_ = h;
 #else
     int flags = O_RDONLY;
-    if (mode == FileOpenMode::CreateTruncateReadWrite) {
-      flags = O_RDWR | O_CREAT | O_TRUNC;
+    if (mode == FileOpenMode::CreateTruncateReadWrite || mode == FileOpenMode::CreateExclusive) {
+      flags = O_RDWR | O_CREAT | (mode == FileOpenMode::CreateExclusive ? O_EXCL : O_TRUNC);
     } else if (mode == FileOpenMode::ReadWriteExisting) {
       flags = O_RDWR;
     }
@@ -866,8 +869,9 @@ export [[nodiscard]] inline Result<void> apply_native_metadata(
 }
 
 export [[nodiscard]] inline Result<void> create_symlink_native(
-    const fs::path& target, const fs::path& link_path, bool target_is_dir = false) {
+    const fs::path& target, const fs::path& link_path, bool target_is_dir = false, bool replace = true) {
 #if defined(_WIN32)
+  (void)replace;
   DWORD flags = target_is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
   flags |= SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
   if (!CreateSymbolicLinkW(link_path.c_str(), target.c_str(), flags)) {
@@ -878,7 +882,7 @@ export [[nodiscard]] inline Result<void> create_symlink_native(
 #else
   (void)target_is_dir;
   std::error_code ec;
-  fs::remove(link_path, ec);
+  if (replace) fs::remove(link_path, ec);
   if (::symlink(target.c_str(), link_path.c_str()) != 0) {
     return std::unexpected(errno_error(ErrorCode::IoError, std::format("symlink '{}'", link_path.string())));
   }
@@ -887,9 +891,9 @@ export [[nodiscard]] inline Result<void> create_symlink_native(
 }
 
 export [[nodiscard]] inline Result<void> create_hardlink_native(
-    const fs::path& existing_target, const fs::path& new_link) {
+    const fs::path& existing_target, const fs::path& new_link, bool replace = true) {
   std::error_code ec;
-  fs::remove(new_link, ec);
+  if (replace) fs::remove(new_link, ec);
   fs::create_hard_link(existing_target, new_link, ec);
   if (ec) {
     return fail(ErrorCode::IoError,
@@ -897,6 +901,12 @@ export [[nodiscard]] inline Result<void> create_hardlink_native(
                             new_link.string(), existing_target.string(), ec.message()));
   }
   return {};
+}
+
+export inline void binary_stdout() {
+#if defined(_WIN32)
+  _setmode(_fileno(stdout), _O_BINARY);
+#endif
 }
 
 export [[nodiscard]] inline TerminalInfo detect_terminal(bool stderr_stream = true) {

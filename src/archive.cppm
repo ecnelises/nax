@@ -146,7 +146,19 @@ class BoundedThreadPool {
   std::vector<std::jthread> workers_;
 };
 
+export struct OperationPlan {
+  struct Item {
+    std::string path;
+    std::string action;
+    std::string target;
+  };
+  std::vector<Item> items;
+  std::uint64_t bytes = 0;
+  bool output_exists = false;
+};
+
 export struct CreateOptions {
+  OperationPlan* preview = nullptr;
   PathOptions path_opts;
   bool overwrite = false;
   bool smart_group = true;
@@ -164,6 +176,8 @@ export struct CreateOptions {
 };
 
 export struct ExtractOptions {
+  OperationPlan* preview = nullptr;
+  bool no_clobber = false;
   fs::path dest_dir = ".";
   bool smart_dir = true;
   bool allow_absolute = false;
@@ -177,8 +191,28 @@ export struct ExtractOptions {
   bool allow_prompt = true;
 };
 
+export inline Result<void> check_destination(const ExtractOptions& opts, const ArchiveEntry& entry,
+                                             const fs::path& target) {
+  if (!opts.preview && !opts.no_clobber) return {};
+  std::error_code ec;
+  auto status = fs::symlink_status(target, ec);
+  if (ec && ec != std::errc::no_such_file_or_directory)
+    return fail(ErrorCode::IoError, std::format("{}: {}", target.string(), ec.message()));
+  const bool exists = fs::exists(status);
+  const bool merge = exists && entry.kind == EntryKind::Directory && fs::is_directory(status);
+  if (exists && !merge && (entry.kind == EntryKind::Directory || fs::is_directory(status)))
+    return fail(ErrorCode::InvalidArgument, std::format("Conflicting directory: {}", target.string()));
+  if (exists && !merge && opts.no_clobber)
+    return fail(ErrorCode::IoError, std::format("Destination already exists: {}", target.string()));
+  if (opts.preview) {
+    opts.preview->items.push_back({entry.path, merge ? "merge" : exists ? "replace" : "create", target.string()});
+    if (entry.kind == EntryKind::Regular) opts.preview->bytes += entry.raw_size;
+  }
+  return {};
+}
+
 export struct ListOptions {
-  enum class View { Compact, Long, Tree, Json };
+  enum class View { Compact, Long, Tree, Json, JsonLines };
   View view = View::Compact;
   std::optional<std::string> password;
   std::vector<std::string> filters;
@@ -330,9 +364,15 @@ inline Result<void> validate_layout(const ArchiveIndex& index, const FileHeader&
                                     std::uint64_t index_offset) {
   std::unordered_map<std::uint32_t, const PageRecord*> pages;
   for (std::size_t i = 0; i < index.groups.size(); ++i) {
-    if (index.groups[i].group_id != i) return fail(ErrorCode::FormatError, "Invalid group ID");
+    const auto& group = index.groups[i];
+    if (group.category > GroupCategory::Uniform || group.default_codec > CodecId::Zstd)
+      return fail(ErrorCode::Unsupported, "Unsupported NAX group");
+    if (group.target_page_size == 0) return fail(ErrorCode::FormatError, "Zero group page size");
+    if (group.group_id != i) return fail(ErrorCode::FormatError, "Invalid group ID");
   }
   for (const auto& p : index.pages) {
+    if (p.flags > 1 || p.codec > CodecId::Zstd)
+      return fail(ErrorCode::Unsupported, "Unsupported NAX page flags or codec");
     if (!pages.emplace(p.page_id, &p).second || p.group_id >= index.groups.size() ||
         p.file_offset < FILE_HEADER_SIZE || p.file_offset > index_offset ||
         p.stored_size > index_offset - p.file_offset ||
@@ -468,7 +508,7 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
     std::span<const fs::path> inputs,
     const PathOptions& path_opts,
     const std::optional<fs::path>& skip_canonical_file,
-    bool capture_xattrs) {
+    bool capture_xattrs, OperationPlan* preview = nullptr) {
   auto targets = resolve_input_targets(inputs, path_opts);
   if (!targets) return std::unexpected(targets.error());
 
@@ -550,7 +590,10 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
     std::sort(children.begin(), children.end());
 
     for (const auto& child : children) {
-      if (should_skip_output(child)) continue;
+      if (should_skip_output(child)) {
+        if (preview) preview->items.push_back({child.string(), "skip-output", {}});
+        continue;
+      }
       auto meta = read_native_metadata(child, capture_xattrs);
       if (!meta) return std::unexpected(meta.error());
 
@@ -558,6 +601,7 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
           child, anchor_dir, path_opts.strip_components, path_opts.preserve_absolute);
       if (meta->kind == EntryKind::Directory) {
         if (path_opts.respect_gitignore && ap && ignore_matcher.is_ignored(*ap, true)) {
+          if (preview) preview->items.push_back({*ap, "ignore", {}});
           continue;
         }
         if (auto r = self(self, child, anchor_dir, ignore_matcher, true); !r) {
@@ -566,6 +610,7 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
       } else {
         if (!ap) continue;
         if (path_opts.respect_gitignore && ignore_matcher.is_ignored(*ap, false)) {
+          if (preview) preview->items.push_back({*ap, "ignore", {}});
           continue;
         }
         if (meta->kind == EntryKind::Regular && meta->nlink > 1 && meta->ino != 0) {
@@ -660,14 +705,16 @@ class PagePipelineWriter {
     if (auto it = group_by_cat_.find(cat); it != group_by_cat_.end()) {
       return it->second;
     }
+    const auto gid = static_cast<std::uint32_t>(groups_.size());
+    auto desired = make_default_group(gid, cat, level_override, page_size_override);
     for (const auto& g : groups_) {
-      if (g.category == cat) {
+      if (g.category == cat && g.default_codec == desired.default_codec &&
+          g.codec_level == desired.codec_level && g.target_page_size == desired.target_page_size) {
         group_by_cat_.emplace(cat, g.group_id);
         return g.group_id;
       }
     }
-    const std::uint32_t gid = static_cast<std::uint32_t>(groups_.size());
-    groups_.push_back(make_default_group(gid, cat, level_override, page_size_override));
+    groups_.push_back(std::move(desired));
     group_by_cat_.emplace(cat, gid);
     return gid;
   }
@@ -927,7 +974,7 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
   if (ec && ec != std::errc::no_such_file_or_directory)
     return fail(ErrorCode::IoError, std::format("{}: {}", archive_path.string(), ec.message()));
   if (fs::exists(status)) {
-    if (!opts.overwrite) return conflict();
+    if (!opts.overwrite && !opts.preview) return conflict();
     if (!fs::is_regular_file(status))
       return fail(ErrorCode::InvalidArgument, "Only regular files can be overwritten");
   }
@@ -936,12 +983,20 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
   auto skip_opt = fs::weakly_canonical(abs_archive, ec);
   if (ec) return fail(ErrorCode::IoError, ec.message());
 
-  auto collected = collect_inputs(inputs, opts.path_opts, skip_opt, opts.capture_xattrs);
+  auto collected = collect_inputs(inputs, opts.path_opts, skip_opt, opts.capture_xattrs, opts.preview);
   if (!collected) return std::unexpected(collected.error());
 
   std::uint64_t total_bytes = 0;
   for (const auto& it : *collected) {
     if (it.meta.kind == EntryKind::Regular) total_bytes += it.meta.size;
+  }
+
+  if (opts.preview) {
+    opts.preview->output_exists = fs::exists(status);
+    opts.preview->bytes = total_bytes;
+    for (const auto& item : *collected)
+      opts.preview->items.push_back({item.archive_path, "add", item.disk_path.string()});
+    return ArchiveInfoSummary{};
   }
 
   FileHeader hdr;
@@ -1138,6 +1193,86 @@ inline Result<std::vector<std::byte>> decode_single_page(
   return raw;
 }
 
+inline const ArchiveEntry* find_member(const ArchiveIndex& index, std::string_view name) {
+  for (const auto& entry : index.entries)
+    if (entry.path == name) return &entry;
+  return nullptr;
+}
+
+export [[nodiscard]] inline Result<void> stream_member(const fs::path& archive, std::string_view name,
+                                                       const ListOptions& opts, std::ostream& out) {
+  auto h = open_nax_archive_v1(archive, opts.password, true, opts.allow_prompt);
+  if (!h) return std::unexpected(h.error());
+  auto* entry = find_member(h->index, name);
+  if (!entry) return fail(ErrorCode::NotFound, std::format("No such member: {}", name));
+  if (entry->kind == EntryKind::Hardlink) entry = find_member(h->index, entry->link_target);
+  if (!entry || entry->kind != EntryKind::Regular)
+    return fail(ErrorCode::InvalidArgument, "cat requires a regular file or hard link");
+  std::unordered_map<std::uint32_t, const PageRecord*> pages;
+  for (const auto& page : h->index.pages) pages.emplace(page.page_id, &page);
+  Sha256Hasher digest;
+  for (const auto& ex : entry->extents) {
+    auto raw = decode_single_page(*h, *pages.at(ex.page_id));
+    if (!raw) return std::unexpected(raw.error());
+    auto bytes = std::span(*raw).subspan(ex.offset_in_page, ex.length);
+    digest.update(bytes);
+    if (!out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size()))
+      return fail(ErrorCode::IoError, "Failed to write member to stdout");
+  }
+  if (!out.flush()) return fail(ErrorCode::IoError, "Failed to flush stdout");
+  if (digest.finalize() != entry->content_sha256)
+    return fail(ErrorCode::FormatError, std::format("File digest mismatch: {}", name));
+  return {};
+}
+
+// Compare names relative to a restore root. Never resolve an archive path on disk.
+export [[nodiscard]] inline Result<OperationPlan> diff_archive(const fs::path& archive,
+    const fs::path& root, const ListOptions& opts) {
+  auto h = open_nax_archive_v1(archive, opts.password, false, opts.allow_prompt);
+  if (!h) return std::unexpected(h.error());
+  std::error_code ec;
+  if (!fs::is_directory(root, ec)) return fail(ErrorCode::InvalidArgument, "diff requires a directory");
+  PathOptions paths;
+  paths.chdir = root;
+  const fs::path dot = ".";
+  auto disk = collect_inputs(std::span(&dot, 1), paths, std::nullopt, false);
+  if (!disk) return std::unexpected(disk.error());
+  std::map<std::string, const ArchiveEntry*> indexed;
+  for (const auto& e : h->index.entries) indexed.emplace(e.path, &e);
+  OperationPlan result;
+  std::vector<std::byte> buffer(1024 * 1024);
+  for (const auto& item : *disk) {
+    auto it = indexed.find(item.archive_path);
+    if (it == indexed.end()) {
+      result.items.push_back({item.archive_path, "added", {}});
+      continue;
+    }
+    const auto& e = *it->second;
+    indexed.erase(it);
+    bool changed = item.meta.kind != e.kind;
+    if (!changed && e.kind == EntryKind::Regular) {
+      changed = item.meta.size != e.raw_size;
+      if (!changed) {
+        auto file = RandomAccessFile::open(item.disk_path, FileOpenMode::ReadOnly);
+        if (!file) return std::unexpected(file.error());
+        Sha256Hasher digest;
+        for (std::uint64_t pos = 0; pos < e.raw_size;) {
+          auto chunk = std::span(buffer).first(std::min<std::uint64_t>(buffer.size(), e.raw_size - pos));
+          if (auto r = file->read_at(pos, chunk); !r) return std::unexpected(r.error());
+          digest.update(chunk);
+          pos += chunk.size();
+        }
+        changed = digest.finalize() != e.content_sha256;
+      }
+    } else if (!changed && (e.kind == EntryKind::Symlink || e.kind == EntryKind::Hardlink)) {
+      changed = item.meta.symlink_target != e.link_target;
+    }
+    if (changed) result.items.push_back({item.archive_path, "modified", {}});
+  }
+  for (const auto& [name, entry] : indexed) result.items.push_back({name, "removed", {}});
+  return result;
+}
+
 inline ArchiveInfoSummary summarize_archive(const OpenArchiveHandle& handle) {
   ArchiveInfoSummary summary;
   summary.version_major = handle.header.version_major;
@@ -1275,6 +1410,7 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
   struct PlannedEntry {
     const ArchiveEntry* entry;
     fs::path target_path;
+    bool created_dir = false;
   };
   std::vector<PlannedEntry> planned;
   planned.reserve(selected.size());
@@ -1298,8 +1434,10 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
         return std::unexpected(sv.error());
       }
     }
+    if (auto r = check_destination(opts, *e, *tp); !r) return std::unexpected(r.error());
     planned.push_back(PlannedEntry{e, std::move(*tp)});
   }
+  if (opts.preview) return planned.size();
 
   std::error_code ec;
   fs::create_directories(dest_root, ec);
@@ -1339,7 +1477,7 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
   for (std::size_t i = 0; i < planned.size(); ++i) {
     const auto* e = planned[i].entry;
     if (e->kind == EntryKind::Directory) {
-      fs::create_directories(planned[i].target_path, ec);
+      planned[i].created_dir = fs::create_directories(planned[i].target_path, ec);
       if (ec) {
         return fail(ErrorCode::IoError,
                     std::format("create_directories '{}': {}", planned[i].target_path.string(), ec.message()));
@@ -1498,7 +1636,8 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
 
   for (std::size_t i = 0; i < planned.size(); ++i) {
     if (planned[i].entry->kind == EntryKind::Directory) continue;
-    fs::rename(staged[i], planned[i].target_path, ec);
+    if (opts.no_clobber) ec = publish_exclusive(staged[i], planned[i].target_path);
+    else fs::rename(staged[i], planned[i].target_path, ec);
     if (ec) return fail(ErrorCode::IoError, std::format("Cannot install '{}': {}",
                                                        planned[i].entry->path, ec.message()));
   }
@@ -1507,7 +1646,7 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
   std::vector<std::size_t> dir_indices;
   for (std::size_t i = 0; i < planned.size(); ++i) {
     if (planned[i].entry->kind == EntryKind::Directory) {
-      dir_indices.push_back(i);
+      if (!opts.no_clobber || planned[i].created_dir) dir_indices.push_back(i);
       continue;
     }
     if (planned[i].entry->kind == EntryKind::Hardlink) continue;
@@ -1646,11 +1785,19 @@ inline std::uint64_t recompute_dead_bytes(const ArchiveIndex& index) {
   return dead;
 }
 
+inline Result<OpenArchiveHandle> open_for_index_update(const fs::path& path,
+    const std::optional<std::string>& password, bool allow_prompt) {
+  auto h = open_nax_archive_v1(path, password, true, allow_prompt);
+  if (h && h->index.has_unknown_metadata)
+    return fail(ErrorCode::Unsupported, "Cannot rewrite an index containing unknown metadata");
+  return h;
+}
+
 export [[nodiscard]] inline Result<ArchiveInfoSummary> append_archive(
     const fs::path& archive_path,
     std::span<const fs::path> inputs,
     const CreateOptions& opts) {
-  auto h = open_nax_archive_v1(archive_path, opts.password, true, opts.allow_prompt);
+  auto h = open_for_index_update(archive_path, opts.password, opts.allow_prompt);
   if (!h) return std::unexpected(h.error());
 
   std::error_code ec;
@@ -1658,9 +1805,19 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> append_archive(
   const fs::path skip_canon = fs::weakly_canonical(abs_archive, ec);
   const std::optional<fs::path> skip_opt = ec ? std::optional<fs::path>{abs_archive} : std::optional<fs::path>{skip_canon};
 
-  auto collected = collect_inputs(inputs, opts.path_opts, skip_opt, opts.capture_xattrs);
+  auto collected = collect_inputs(inputs, opts.path_opts, skip_opt, opts.capture_xattrs, opts.preview);
   if (!collected) return std::unexpected(collected.error());
 
+  if (opts.preview) {
+    std::unordered_set<std::string_view> existing;
+    for (const auto& e : h->index.entries) existing.insert(e.path);
+    for (const auto& item : *collected) {
+      opts.preview->items.push_back({item.archive_path, existing.contains(item.archive_path) ? "replace" : "add",
+                                      item.disk_path.string()});
+      if (item.meta.kind == EntryKind::Regular) opts.preview->bytes += item.meta.size;
+    }
+    return ArchiveInfoSummary{};
+  }
   {
     std::unordered_set<std::string_view> replacements;
     for (const auto& item : *collected) replacements.insert(item.archive_path);
@@ -1805,11 +1962,11 @@ export [[nodiscard]] inline Result<std::size_t> remove_entries(
     const fs::path& archive_path,
     std::span<const std::string> patterns,
     const std::optional<std::string>& password,
-    bool allow_prompt = true) {
+    bool allow_prompt = true, OperationPlan* preview = nullptr) {
   if (patterns.empty()) {
     return fail(ErrorCode::InvalidArgument, "No entry paths or patterns specified to remove");
   }
-  auto h = open_nax_archive_v1(archive_path, password, true, allow_prompt);
+  auto h = open_for_index_update(archive_path, password, allow_prompt);
   if (!h) return std::unexpected(h.error());
 
   const FileHeader hdr = h->header;
@@ -1824,11 +1981,13 @@ export [[nodiscard]] inline Result<std::size_t> remove_entries(
   std::size_t removed_count = 0;
   for (auto& e : index.entries) {
     if (entry_matches_filters(e.path, patterns)) {
+      if (preview) preview->items.push_back({e.path, "remove", {}});
       ++removed_count;
     } else {
       kept.push_back(std::move(e));
     }
   }
+  if (preview) return removed_count;
   if (removed_count == 0) {
     return 0;
   }
@@ -1872,7 +2031,7 @@ export [[nodiscard]] inline Result<std::size_t> remove_entries(
 export [[nodiscard]] inline Result<ArchiveInfoSummary> compact_archive(
     const fs::path& archive_path, const std::optional<std::string>& password,
     bool quiet = false, bool allow_prompt = true) {
-  auto h = open_nax_archive_v1(archive_path, password, true, allow_prompt);
+  auto h = open_for_index_update(archive_path, password, allow_prompt);
   if (!h) return std::unexpected(h.error());
 
   std::unordered_set<std::uint32_t> referenced;

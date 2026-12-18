@@ -1,17 +1,22 @@
 _nax() {
     local cmd=${COMP_WORDS[1]} cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
-    local words="" opts="--help --help-all --password --no-input" kind=file item
+    local words="" opts="--help --help-all --password --password-stdin --no-input" kind=file item
     local pack="--chdir --git-ignore --level --threads --quiet --no-smart-group --no-dedup --no-xattrs --keep-parents --strip-components --absolute-paths --page-size"
     if (( COMP_CWORD == 1 )); then
-        words="c d l t a rm info compact passwd completion --help --version"
+        words="c d l t a rm info compact passwd cat diff capabilities completion --help --version"
     elif [[ $cmd == completion ]]; then
         words="bash zsh fish"
     else
+        [[ $cmd == cat ]] || opts="$opts --json"
         case $cmd in
-            c|create|compress) opts="$opts $pack --output --force --force-format --encrypt --plaintext-index" ;;
-            d|x|extract|decompress) opts="$opts --chdir --threads --quiet --no-xattrs --no-smart-dir --preserve-permissions --absolute-paths"; kind=archive ;;
-            l|ls|list) opts="$opts --tree --json --long"; kind=archive ;;
-            a|append) opts="$opts $pack"; (( COMP_CWORD == 2 )) && kind=nax ;;
+            c|create|compress) opts="$opts $pack --dry-run --no-clobber --output --force --force-format --encrypt --plaintext-index" ;;
+            d|x|extract|decompress) opts="$opts --dry-run --no-clobber --chdir --threads --quiet --no-xattrs --no-smart-dir --preserve-permissions --absolute-paths"; kind=archive ;;
+            l|ls|list) opts="$opts --tree --jsonl --limit --offset --long"; kind=archive ;;
+            a|append) opts="$opts $pack --dry-run"; (( COMP_CWORD == 2 )) && kind=nax ;;
+            rm|remove) opts="$opts --dry-run --quiet"; kind=nax ;;
+            diff) kind=nax; (( COMP_CWORD > 2 )) && kind=directory ;;
+            cat) kind=nax ;;
+            capabilities) opts="--help --json" ;;
             t|test|verify) opts="$opts --quiet --threads"; kind=nax ;;
             passwd|rekey) opts="$opts --new-password --quiet"; kind=nax ;;
             *) opts="$opts --quiet"; kind=nax ;;

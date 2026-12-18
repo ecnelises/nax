@@ -426,10 +426,9 @@ static bool test_anti_tar_bomb_extraction() {
   return true;
 }
 
-static bool write_malicious_nax(const fs::path& out_path, const ArchiveIndex& idx) {
+static bool write_test_index(const fs::path& out_path, std::span<const std::byte> raw_idx) {
   FileHeader hdr;
   (void)random_bytes(hdr.archive_uuid);
-  const auto raw_idx = idx.serialize();
   std::vector<std::byte> framed;
   framed.push_back(static_cast<std::byte>(CodecId::Store));
   framed.insert(framed.end(), raw_idx.begin(), raw_idx.end());
@@ -450,6 +449,67 @@ static bool write_malicious_nax(const fs::path& out_path, const ArchiveIndex& id
   return true;
 }
 
+static bool test_v1_extensions() {
+  FileHeader header;
+  header.version_minor = FORMAT_VERSION_MINOR + 1;
+  auto future = FileHeader::deserialize(header.serialize());
+  CHECK(!future && future.error().code == ErrorCode::Unsupported);
+  header.version_minor = 0;
+  header.flags = 4;
+  auto flags = FileHeader::deserialize(header.serialize());
+  CHECK(!flags && flags.error().code == ErrorCode::Unsupported);
+
+  TempDirGuard tmp("extensions");
+  const auto archive = tmp.dir / "extra.nax";
+  ArchiveIndex idx;
+  ArchiveEntry entry;
+  entry.path = "empty";
+  entry.content_sha256 = sha256({});
+  idx.entries.push_back(entry);
+  auto raw = idx.serialize();
+  // Replace the final zero TLV count with a single zero-length optional tag.
+  raw[raw.size() - 2] = std::byte{1};
+  raw.insert(raw.end(), {std::byte{42}, {}, {}, {}, {}, {}});
+  CHECK(write_test_index(archive, raw));
+  auto original = read_entire_file(archive);
+  CHECK(original && verify_archive(archive, std::nullopt, 1, true));
+  const auto other = tmp.dir / "other";
+  write_text_file(other, "add");
+  auto add = append_archive(archive, std::array{other}, {});
+  auto rm = remove_entries(archive, std::array{std::string("empty")}, std::nullopt);
+  auto compact = compact_archive(archive, std::nullopt, true);
+  CHECK(!add && add.error().code == ErrorCode::Unsupported);
+  CHECK(!rm && rm.error().code == ErrorCode::Unsupported);
+  CHECK(!compact && compact.error().code == ErrorCode::Unsupported);
+  auto after = read_entire_file(archive);
+  CHECK(after && *after == *original);
+  return true;
+}
+
+static bool test_append_settings() {
+  TempDirGuard tmp("append_settings");
+  const auto archive = tmp.dir / "settings.nax";
+  const auto first = tmp.dir / "first", second = tmp.dir / "second";
+  write_text_file(first, std::string(10000, 'A'));
+  write_text_file(second, std::string(9000, 'B'));
+  CreateOptions opts;
+  opts.quiet = true;
+  opts.smart_group = false;
+  opts.page_size_override = 65536;
+  CHECK(create_archive(archive, std::array{first}, opts));
+  opts.level_override = 0;
+  opts.page_size_override = 4096;
+  CHECK(append_archive(archive, std::array{second}, opts));
+  auto h = open_nax_archive_v1(archive, std::nullopt, false, false);
+  CHECK(h && h->index.groups.size() == 2 && h->index.pages.size() == 4);
+  CHECK(h->index.groups[0].default_codec == CodecId::Zstd);
+  CHECK(h->index.groups[1].default_codec == CodecId::Store);
+  CHECK(h->index.entries.back().extents.size() == 3);
+  for (const auto& page : h->index.pages)
+    if (page.group_id == 1) CHECK(page.codec == CodecId::Store && page.raw_size <= 4096);
+  return true;
+}
+
 static bool test_path_traversal_and_symlink_escape() {
   TempDirGuard tmp("security");
   const fs::path dest = tmp.dir / "sandbox" / "extract";
@@ -465,7 +525,7 @@ static bool test_path_traversal_and_symlink_escape() {
     idx.entries.push_back(std::move(evil));
 
     const fs::path mal = tmp.dir / "trav.nax";
-    CHECK(write_malicious_nax(mal, idx));
+    CHECK(write_test_index(mal, idx.serialize()));
 
     ExtractOptions eopts;
     eopts.dest_dir = dest;
@@ -487,7 +547,7 @@ static bool test_path_traversal_and_symlink_escape() {
     idx.entries.push_back(std::move(evil));
 
     const fs::path mal = tmp.dir / "sym_esc.nax";
-    CHECK(write_malicious_nax(mal, idx));
+    CHECK(write_test_index(mal, idx.serialize()));
 
     ExtractOptions eopts;
     eopts.dest_dir = dest;
@@ -515,6 +575,14 @@ static bool test_encryption_tamper_and_rekey() {
   copts.quiet = true;
   std::vector<fs::path> inputs{src};
   CHECK(create_archive(nax_file, inputs, copts).has_value());
+
+  auto scrypt = copts;
+  scrypt.kdf_params.alg = KdfAlg::Scrypt;
+  const auto alt = tmp.dir / "scrypt.nax";
+  CHECK(create_archive(alt, inputs, scrypt));
+  auto reopened = open_nax_archive_v1(alt, scrypt.password, true, false);
+  CHECK(reopened && reopened->header.kdf.alg == KdfAlg::Scrypt);
+  CHECK(verify_archive(alt, scrypt.password, 1, true, false));
 
   // Listing without password should fail with PasswordRequired when prompting is disabled
   {
@@ -990,6 +1058,50 @@ static bool test_cli() {
   write_text_file("src/main.cpp", "code");
   write_text_file("src/other.txt", "other");
   write_text_file("a.txt", "hello");
+  for (auto flag : {"--level", "--threads", "--strip-components", "--page-size"}) {
+    for (auto value : {"", "-1", "1x", "18446744073709551616"}) {
+      CHECK(run({"nax", "c", "a.txt", flag, value}) == 8 && error.contains(flag));
+      CHECK(!fs::exists("a.txt.nax"));
+    }
+  }
+  for (auto size : {"0", "K", "4095", "3K", "4G", "4294967296"})
+    CHECK(run({"nax", "c", "a.txt", "--page-size", size}) == 8 && error.contains("--page-size"));
+  CHECK(run({"nax", "c", "a.txt", "-l", "23"}) == 8 && error.contains("-l"));
+  CHECK(run({"nax", "c", "a.txt", "-l", "22", "--page-size", "16k", "-j", "1", "-o", "limits"}) == 0);
+  CHECK(run({"nax", "t", "limits.nax"}) == 0);
+  CHECK(run({"nax", "capabilities", "--json"}) == 0 && output.contains("\"schema\":1"));
+  CHECK(run({"nax", "help", "extract", "--json"}) == 0 && output.contains("--no-clobber"));
+  CHECK(run({"nax", "c", "--bad", "--json"}) == 8 && output.empty() && error.contains("InvalidArgument"));
+  CHECK(run({"nax", "c", "src", "--dry-run", "--json"}) == 0 && !fs::exists("src.nax"));
+  CHECK(output.contains("src/main.cpp") && output.contains("\"bytes\":9"));
+  CHECK(run({"nax", "c", "-f", "--no-clobber", "src"}) == 8);
+  CHECK(run({"nax", "c", "src", "-o", "agent", "--json"}) == 0 && output.contains("\"verified\":true"));
+  auto original = read_entire_file("agent.nax");
+  CHECK(original);
+  CHECK(run({"nax", "append", "agent.nax", "a.txt", "--dry-run", "--json"}) == 0 && output.contains("a.txt"));
+  CHECK(run({"nax", "rm", "agent.nax", "src/*.txt", "--dry-run", "--json"}) == 0);
+  CHECK(output.contains("other.txt") && !output.contains("main.cpp"));
+  CHECK(run({"nax", "compact", "agent.nax", "--dry-run"}) == 8);
+  auto after_preview = read_entire_file("agent.nax");
+  CHECK(after_preview && *after_preview == *original);
+  CHECK(run({"nax", "cat", "agent.nax", "src/main.cpp"}) == 0 && output == "code");
+  CHECK(run({"nax", "cat", "agent.nax", "src/*.cpp"}) == 10 && output.empty());
+  CHECK(run({"nax", "l", "agent.nax", "--jsonl", "--offset", "1", "--limit", "1"}) == 0);
+  CHECK(std::count(output.begin(), output.end(), '\n') == 1 && output.contains("\"path\":"));
+  CHECK(run({"nax", "d", "agent.nax", "-C", "agent-out", "--dry-run", "--json"}) == 0);
+  CHECK(!fs::exists("agent-out") && output.contains("agent-out/src/main.cpp"));
+  CHECK(run({"nax", "d", "agent.nax", "-C", "agent-out", "--no-clobber"}) == 0);
+  CHECK(run({"nax", "diff", "agent.nax", "agent-out", "--json"}) == 0 && output.contains("\"identical\":true"));
+  write_text_file("agent-out/src/main.cpp", "edit");
+  fs::remove("agent-out/src/other.txt");
+  write_text_file("agent-out/new", "new file");
+  CHECK(run({"nax", "diff", "agent.nax", "agent-out", "--json"}) == 0);
+  CHECK(output.contains("modified") && output.contains("removed") && output.contains("added"));
+  CHECK(run({"nax", "d", "agent.nax", "-C", "agent-out", "--no-clobber", "--json"}) == 1);
+  CHECK(output.empty() && error.contains("IoError") && !fs::exists("agent-out/src/other.txt"));
+  CHECK(run({"nax", "d", "agent.nax", "-C", "agent-out", "--dry-run"}) == 0 && output.contains("replace"));
+  write_text_file("--json", "literal");
+  CHECK(run({"nax", "c", "-o", "literal", "--", "--json"}) == 0 && output.contains("Created"));
   CHECK(run({"nax", "c", "missing", "src"}) != 0 && error.contains("missing") && !error.contains("-o"));
   CHECK(run({"nax", "c", "a.txt", "src"}) != 0 && error.contains("-o"));
   CHECK(run({"nax", "c", "src/"}) == 0 && fs::exists("src.nax"));
@@ -1024,7 +1136,9 @@ int main() {
     const char* name;
     bool (*fn)();
   };
-  const std::array<TestCase, 18> cases{{
+  const std::array<TestCase, 20> cases{{
+      {"v1_extensions", test_v1_extensions},
+      {"append_settings", test_append_settings},
       {"multipage_dedup_candidates", test_multipage_dedup_candidates},
       {"cli", test_cli},
       {"roundtrip_matrix", test_roundtrip_matrix},

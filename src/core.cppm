@@ -22,20 +22,21 @@ export module nax.core;
 
 namespace nax {
 
-export inline constexpr std::string_view NAX_VERSION = "0.1.0";
+export inline constexpr std::string_view NAX_VERSION = NAX_PROJECT_VERSION;
 
+// Values are also the public process exit codes. Keep existing assignments stable.
 export enum class ErrorCode : std::uint8_t {
   IoError = 1,
-  FormatError,
-  CryptoError,
-  AuthFailed,
-  PasswordRequired,
-  CodecError,
-  SecurityViolation,
-  InvalidArgument,
-  LegacyArchiveError,
-  NotFound,
-  Unsupported,
+  FormatError = 2,
+  CryptoError = 3,
+  AuthFailed = 4,
+  PasswordRequired = 5,
+  CodecError = 6,
+  SecurityViolation = 7,
+  InvalidArgument = 8,
+  LegacyArchiveError = 9,
+  NotFound = 10,
+  Unsupported = 11,
 };
 
 export struct Error {

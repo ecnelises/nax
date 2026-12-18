@@ -1,0 +1,74 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: brew install cmake ninja llvm@21
+      - name: Build and test standalone binary
+        run: |
+          cmake --preset portable
+          cmake --build --preset portable
+          ctest --preset portable --output-on-failure --no-tests=error
+          cpack --config build/portable/CPackConfig.cmake -G TGZ
+      - name: Check benchmark round trips
+        run: python3 benchmarks/run.py build/portable/nax --quick
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: macos-arm64
+          path: build/portable/packages/*.tar.gz
+          if-no-files-found: error
+
+  macos-compatibility:
+    needs: macos
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: macos-arm64
+          path: package
+      - name: Run the packaged binary on an older macOS
+        run: |
+          mkdir extracted
+          tar -xzf package/*.tar.gz -C extracted --strip-components 1
+          codesign --verify --strict extracted/bin/nax
+          python3 tests/compatibility.py extracted/bin/nax
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [deb, rpm]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build, test and install in container
+        run: ./packaging/linux.sh ${{ matrix.package }}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-x86_64-${{ matrix.package }}
+          path: build/packages/*.${{ matrix.package }}
+          if-no-files-found: error

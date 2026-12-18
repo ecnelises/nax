@@ -106,7 +106,8 @@ export [[nodiscard]] inline Result<void> random_bytes(std::span<std::byte> out) 
   return {};
 }
 
-export [[nodiscard]] inline Result<Key256> derive_kek(std::string_view password, KdfParams& params) {
+export [[nodiscard]] inline Result<Key256> derive_kek(std::string_view password, KdfParams& params,
+                                              bool allow_fallback = false) {
   Key256 kek{};
   if (params.alg == KdfAlg::Argon2id) {
     std::unique_ptr<EVP_KDF, EvpKdfDeleter> kdf(EVP_KDF_fetch(nullptr, "ARGON2ID", nullptr));
@@ -138,6 +139,7 @@ export [[nodiscard]] inline Result<Key256> derive_kek(std::string_view password,
       }
       return fail(ErrorCode::CryptoError, std::format("Argon2id derive failed: {}", last_openssl_error()));
     }
+    if (!allow_fallback) return fail(ErrorCode::Unsupported, "Argon2id provider unavailable");
     params.alg = KdfAlg::Scrypt;
   }
 
@@ -281,7 +283,7 @@ export [[nodiscard]] inline Result<void> wrap_master_key(
   auto rnonce = random_bytes(out_nonce);
   if (!rnonce) return std::unexpected(rnonce.error());
 
-  auto kek = derive_kek(password, params);
+  auto kek = derive_kek(password, params, true);
   if (!kek) return std::unexpected(kek.error());
 
   static constexpr std::array<std::byte, 12> kWrapAad{
