@@ -89,6 +89,21 @@ static std::vector<std::byte> make_random_bytes(std::size_t n, std::uint32_t see
   return out;
 }
 
+// Exercise exception unwinding from the standard library through an RAII frame.
+static bool test_runtime_unwind() {
+  fs::path missing;
+  try {
+    TempDirGuard temp("unwind");
+    missing = temp.dir / "missing";
+    (void)fs::file_size(missing);
+  } catch (const fs::filesystem_error& error) {
+    CHECK(error.path1() == missing);
+    CHECK(!fs::exists(missing.parent_path()));
+    return true;
+  }
+  return false;
+}
+
 static bool test_classifier_and_entropy() {
   CHECK(make_default_group(0, GroupCategory::FastBinary).codec_level == 3);
   CHECK(make_default_group(0, GroupCategory::FastBinary, 1).codec_level == 1);
@@ -1136,7 +1151,8 @@ int main() {
     const char* name;
     bool (*fn)();
   };
-  const std::array<TestCase, 20> cases{{
+  const std::array<TestCase, 21> cases{{
+      {"runtime_unwind", test_runtime_unwind},
       {"v1_extensions", test_v1_extensions},
       {"append_settings", test_append_settings},
       {"multipage_dedup_candidates", test_multipage_dedup_candidates},

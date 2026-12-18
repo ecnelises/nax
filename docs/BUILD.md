@@ -85,31 +85,20 @@ can retrieve the ticket online.
 See Apple's [code signing guide](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac/)
 and [notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow).
 
-### Debian and Fedora packages from macOS
+### Linux packages
 
-With Docker running (e.g. OrbStack), run either command from the repository root:
+Run `./packaging/linux.sh deb` or `./packaging/linux.sh rpm` with Docker on
+arm64 or x86_64. The script builds on Debian 13 or Fedora 43, tests the
+installed package and writes it to `build/packages/`.
 
-```sh
-./packaging/linux.sh deb
-./packaging/linux.sh rpm
-```
+Both link libstdc++ and libgcc statically using conda-forge GCC 14.4.
+CI rejects direct dependencies on these runtimes and glibc symbols newer
+than `GLIBC_2.34`. OpenSSL, libarchive and zstd remain dynamic.
 
-The scripts build for the Docker engine's native architecture in Debian 13 or
-Fedora 43. They run CTest, use CPack to generate dependency metadata, install the
-package in the disposable container and check a restore before copying the file to
-`build/packages/`. The build images remain cached locally.
-
-On a native Linux build host, see the build dependencies in
-`packaging/deb.Dockerfile` or `packaging/rpm.Dockerfile`. After building and testing
-with the Linux preset, run the matching command:
-
-```sh
-cpack --config build/linux-clang/CPackConfig.cmake -G DEB
-cpack --config build/linux-clang/CPackConfig.cmake -G RPM
-```
-
-Native output goes to `build/linux-clang/packages/` and installs under `/usr`.
-Linux packages are unsigned. Both include the BSD-3-Clause license.
+For native builds, see `packaging/linux.Dockerfile` for dependencies.
+Use `-DNAX_STATIC_GNU_RUNTIME=ON` to link local static runtimes (optional,
+glibc requirements may vary). After building with the Linux preset, run
+`cpack --config build/linux-clang/CPackConfig.cmake -G DEB` or use `-G RPM`.
 
 ## Comparing two versions
 

@@ -95,6 +95,12 @@ endif()
 
 add_executable(nax src/main.cpp)
 target_link_libraries(nax PRIVATE nax_modules)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  option(NAX_STATIC_GNU_RUNTIME "Link libstdc++ and libgcc into the Linux executables" OFF)
+  if(NAX_STATIC_GNU_RUNTIME)
+    target_link_options(nax_modules INTERFACE -static-libstdc++ -static-libgcc)
+  endif()
+endif()
 if(APPLE)
   # Rewriting LC_RPATH at install time would invalidate the signed Mach-O.
   set_target_properties(nax PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE)
