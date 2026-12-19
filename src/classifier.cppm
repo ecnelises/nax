@@ -18,6 +18,7 @@ module;
 export module nax.classifier;
 
 import nax.core;
+import nax.cpu;
 import nax.format;
 import nax.codec;
 
@@ -89,16 +90,7 @@ inline bool is_known_text_filename(const fs::path& p) {
 }
 
 inline bool looks_like_text(std::span<const std::byte> sample) noexcept {
-  if (sample.empty()) return false;
-  std::size_t printable = 0;
-  for (std::byte b : sample) {
-    const auto u = static_cast<std::uint8_t>(b);
-    if (u == 0) return false;
-    if ((u >= 0x20 && u <= 0x7E) || u == '\n' || u == '\r' || u == '\t' || u >= 0x80) {
-      ++printable;
-    }
-  }
-  return (printable * 100) / sample.size() >= 90;
+  return cpu::text_sample(reinterpret_cast<const unsigned char*>(sample.data()), sample.size());
 }
 
 inline bool has_compressed_magic(std::span<const std::byte> head) noexcept {

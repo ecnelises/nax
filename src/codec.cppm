@@ -7,6 +7,7 @@ module;
 #include <cstring>
 #include <expected>
 #include <format>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -45,8 +46,12 @@ export [[nodiscard]] inline Result<std::pair<CodecId, std::vector<std::byte>>> c
 
   const std::size_t bound = ZSTD_compressBound(raw.size());
   std::vector<std::byte> out(bound);
-  const std::size_t compressed_sz = ZSTD_compress(
-      out.data(), out.size(), raw.data(), raw.size(), level);
+  // Each worker owns its context. The one-shot API resets frame parameters.
+  thread_local std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context(
+      ZSTD_createCCtx(), ZSTD_freeCCtx);
+  if (!context) return fail(ErrorCode::CodecError, "Cannot allocate Zstd context");
+  const std::size_t compressed_sz = ZSTD_compressCCtx(
+      context.get(), out.data(), out.size(), raw.data(), raw.size(), level);
   if (ZSTD_isError(compressed_sz)) {
     return fail(ErrorCode::CodecError,
                 std::format("ZSTD_compress failed: {}", ZSTD_getErrorName(compressed_sz)));
@@ -81,8 +86,12 @@ export [[nodiscard]] inline Result<std::vector<std::byte>> decompress_page_paylo
       (frame_size != ZSTD_CONTENTSIZE_UNKNOWN && frame_size != expected_raw_size))
     return fail(ErrorCode::CodecError, "Invalid Zstd frame size");
   std::vector<std::byte> out(static_cast<std::size_t>(expected_raw_size));
-  const std::size_t decompressed_sz = ZSTD_decompress(
-      out.data(), out.size(), stored.data(), stored.size());
+  // Each worker owns its context. The one-shot API resets frame parameters.
+  thread_local std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> context(
+      ZSTD_createDCtx(), ZSTD_freeDCtx);
+  if (!context) return fail(ErrorCode::CodecError, "Cannot allocate Zstd context");
+  const std::size_t decompressed_sz = ZSTD_decompressDCtx(
+      context.get(), out.data(), out.size(), stored.data(), stored.size());
   if (ZSTD_isError(decompressed_sz)) {
     return fail(ErrorCode::CodecError,
                 std::format("ZSTD_decompress failed: {}", ZSTD_getErrorName(decompressed_sz)));

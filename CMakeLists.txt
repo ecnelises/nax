@@ -58,6 +58,7 @@ target_sources(nax_modules
     FILE_SET CXX_MODULES BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}" FILES
       "${CMAKE_CURRENT_BINARY_DIR}/completion.cppm"
       src/core.cppm
+      src/cpu.cppm
       src/platform.cppm
       src/crypto.cppm
       src/codec.cppm
@@ -120,7 +121,9 @@ if(_nax_llvm_libcxx_dir)
   set_target_properties(nax_tests PROPERTIES BUILD_RPATH "${_nax_llvm_libcxx_dir}")
 endif()
 add_test(NAME nax_tests COMMAND nax_tests)
-set_tests_properties(nax_tests PROPERTIES ENVIRONMENT_MODIFICATION "NAX_PASSWORD=unset:")
+add_test(NAME nax_tests_mapped COMMAND nax_tests)
+set_tests_properties(nax_tests nax_tests_mapped PROPERTIES ENVIRONMENT_MODIFICATION "NAX_PASSWORD=unset:")
+set_tests_properties(nax_tests_mapped PROPERTIES ENVIRONMENT "NAX_MMAP=1")
 find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME v1_compatibility COMMAND "${Python3_EXECUTABLE}"

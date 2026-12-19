@@ -20,6 +20,31 @@ cmake --build --preset linux-clang
 ctest --test-dir build/linux-clang --output-on-failure
 ```
 
+## Platform backends
+
+Use the `windows-msvc` preset from a Visual Studio developer shell with
+the dependencies on CMake's search path. On BSD use Ninja and a matching
+Clang and clang-scan-deps pair, as on Linux.
+
+- x86-64 uses SSE2. GCC and Clang in GNU mode can dispatch to AVX2 or
+  AVX-512BW at runtime. AArch64 uses NEON.
+- RV64 on Unix defaults to aligned word scans. For known targets, set
+  `CXXFLAGS=-march=rv64gc_zba_zbb_zbs` when configuring a fresh build.
+  Zbb uses `orc.b` with compiler support for `riscv_bitmanip.h`. Zbs
+  accelerates scalar whitespace tests. The compiler selects Zba instructions.
+  `-march=rv64gcv` selects the vector path. These choices are compile-time,
+  so keep generic packages on RV64GC.
+- `nax.cpu` contains the byte scanner. Extend `nax.platform` for file
+  mappings, access hints, staging handles and directory enumeration.
+  Mapping failures fall back to positional reads.
+
+Default verification maps pending archives of at least 1 MiB and
+staged output files of at least 8 MiB. Set `NAX_MMAP=0` to disable mapping or `NAX_MMAP=1` to
+also map existing archives for extraction, cat and verification. Use
+the latter only on stable local files. Concurrent truncation can fault
+a mapped reader. On macOS, `NAX_NOCACHE=1` requests uncached reads of
+packing inputs of at least 8 MiB.
+
 ## Install and package
 
 After the macOS build, install under a user-owned prefix and read the manual:

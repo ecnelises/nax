@@ -21,6 +21,8 @@ jobs:
           persist-credentials: false
       - name: Install dependencies
         run: brew install cmake ninja llvm@21
+      - name: Check CPU backends and unsupported targets
+        run: python3 tests/cpu_targets.py "$(brew --prefix llvm@21)/bin/clang++"
       - name: Build and test standalone binary
         run: |
           cmake --preset portable

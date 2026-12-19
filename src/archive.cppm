@@ -1,6 +1,7 @@
 module;
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -13,6 +14,7 @@ module;
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -67,6 +69,27 @@ class BoundedThreadPool {
     if (stopping_) return;
     queue_.emplace_back(std::forward<Fn>(fn));
     cv_work_.notify_one();
+  }
+
+  // Only the producer waits on these futures, never another pool worker.
+  template <typename T, typename Fn>
+  std::future<Result<T>> schedule(Fn&& fn) {
+    auto task = std::make_shared<std::packaged_task<Result<T>()>>(std::forward<Fn>(fn));
+    auto result = task->get_future();
+    submit([task]() -> Result<void> {
+      (*task)();
+      return {};
+    });
+    return result;
+  }
+
+  template <typename T>
+  Result<T> receive(std::future<Result<T>>& result) {
+    // On cancellation workers drop the task, making the future ready with a
+    // broken promise. Return the original pool error instead.
+    result.wait();
+    if (has_error()) return std::unexpected(*take_error());
+    return result.get();
   }
 
   void wait_all() {
@@ -256,6 +279,7 @@ export struct VerifyReport {
 
 export struct OpenArchiveHandle {
   RandomAccessFile file;
+  FileMapping mapping;
   std::uint64_t file_size = 0;
   FileHeader header;
   FileFooter footer;
@@ -459,6 +483,7 @@ inline Result<OpenArchiveHandle> open_archive_impl(
   if (auto r = validate_layout(*idx, *hdr, ftr->index_offset); !r) return std::unexpected(r.error());
   return OpenArchiveHandle{
       .file = std::move(*rf),
+      .mapping = {},
       .file_size = *fsz,
       .header = *hdr,
       .footer = *ftr,
@@ -552,16 +577,14 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
                        const fs::path& dir_disk,
                        const fs::path& anchor_dir,
                        IgnoreMatcher ignore_matcher,
-                       bool emit_dir_itself) -> Result<void> {
+                       bool emit_dir_itself, NativeMetadata directory) -> Result<void> {
     if (emit_dir_itself) {
       if (auto ap = format_archive_entry_path(
               dir_disk, anchor_dir, path_opts.strip_components, path_opts.preserve_absolute)) {
         if (path_opts.respect_gitignore && ignore_matcher.is_ignored(*ap, true)) {
           return {};
         }
-        auto meta = read_native_metadata(dir_disk, capture_xattrs);
-        if (!meta) return std::unexpected(meta.error());
-        if (auto r = record(dir_disk, *ap, std::move(*meta)); !r) return std::unexpected(r.error());
+        if (auto r = record(dir_disk, *ap, std::move(directory)); !r) return std::unexpected(r.error());
       }
     }
 
@@ -580,22 +603,19 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
       }
     }
 
-    std::error_code ec;
-    std::vector<fs::path> children;
-    for (const auto& de : fs::directory_iterator(dir_disk, ec)) {
-      children.push_back(de.path());
-    }
-    if (ec) {
-      return fail(ErrorCode::IoError, std::format("directory_iterator '{}': {}", dir_disk.string(), ec.message()));
-    }
-    std::sort(children.begin(), children.end());
+    auto children = list_directory(dir_disk);
+    if (!children) return std::unexpected(children.error());
+    std::sort(children->begin(), children->end(), [](const auto& a, const auto& b) {
+      return a.path < b.path;
+    });
 
-    for (const auto& child : children) {
+    for (const auto& item : *children) {
+      const auto& child = item.path;
       if (should_skip_output(child)) {
         if (preview) preview->items.push_back({child.string(), "skip-output", {}});
         continue;
       }
-      auto meta = read_native_metadata(child, capture_xattrs);
+      auto meta = read_native_metadata(child, capture_xattrs, &item);
       if (!meta) return std::unexpected(meta.error());
 
       auto ap = format_archive_entry_path(
@@ -605,7 +625,7 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
           if (preview) preview->items.push_back({*ap, "ignore", {}});
           continue;
         }
-        if (auto r = self(self, child, anchor_dir, ignore_matcher, true); !r) {
+        if (auto r = self(self, child, anchor_dir, ignore_matcher, true, std::move(*meta)); !r) {
           return std::unexpected(r.error());
         }
       } else {
@@ -640,7 +660,7 @@ inline Result<std::vector<CollectedItem>> collect_inputs(
     IgnoreMatcher matcher;
     if (meta->kind == EntryKind::Directory) {
       if (auto r = visit_dir(visit_dir, tgt.disk_root, tgt.anchor_dir, std::move(matcher),
-                             tgt.include_root_itself);
+                             tgt.include_root_itself, std::move(*meta));
           !r) {
         return std::unexpected(r.error());
       }
@@ -720,20 +740,97 @@ class PagePipelineWriter {
     return gid;
   }
 
+  // Read and hash ahead on the existing worker pool. Only the producer
+  // assigns page IDs and dedup winners, in input order.
+  struct Prepared {
+    std::vector<std::byte> bytes;
+    Sha256Digest digest;
+    GroupCategory category;
+  };
+
+  void prepare(std::span<const CollectedItem> remaining, const CreateOptions& opts) {
+    if (opts.threads == 1) return;
+    const auto limit = std::min<std::size_t>(512 * 1024,
+        opts.page_size_override ? opts.page_size_override : 512 * 1024);
+    for (auto& item : remaining.first(std::min<std::size_t>(remaining.size(), 16))) {
+      if (item.meta.kind != EntryKind::Regular || !item.meta.size || item.meta.size > limit ||
+          pending_.contains(&item)) continue;
+      auto read = pool_.schedule<Prepared>(
+          [path = item.disk_path, n = item.meta.size, smart = opts.smart_group && opts.level_override != 0]()
+              -> Result<Prepared> {
+        auto file = RandomAccessFile::open(path, FileOpenMode::ReadOnly);
+        if (!file) return std::unexpected(file.error());
+        auto size = file->size();
+        if (!size) return std::unexpected(size.error());
+        if (*size != n) return fail(ErrorCode::IoError, std::format("Input size changed: {}", path.string()));
+        Prepared data;
+        data.bytes.resize(n);
+        if (auto r = file->read_at(0, data.bytes); !r) return std::unexpected(r.error());
+        data.category = smart ? classify_file(path, std::span(data.bytes).first(std::min<std::size_t>(4096, n)))
+                              : GroupCategory::Uniform;
+        data.digest = sha256(data.bytes);
+        return data;
+      });
+      pending_.emplace(&item, std::move(read));
+    }
+  }
+
+  Result<std::vector<ExtentRecord>> add_single_page_file(
+      std::uint32_t group_id, std::string_view archive_path, DedupIndex* dedup,
+      const Sha256Digest& out_content_sha256, std::vector<std::byte> file_data) {
+    const auto file_size = file_data.size();
+    const auto target_psz = std::max<std::size_t>(4096, groups_.at(group_id).target_page_size);
+    if (dedup) {
+      if (auto it = dedup->by_digest.find(out_content_sha256); it != dedup->by_digest.end()) {
+        if (progress_) progress_->advance(file_size, 1, archive_path);
+        return it->second;
+      }
+    }
+    auto& active = active_pages_[group_id];
+    if (active.has_page && active.buf.size() + file_size > target_psz) {
+      if (auto f = flush_active_page(group_id); !f) return std::unexpected(f.error());
+    }
+    if (!active.has_page) {
+      active.page_id = next_page_id_++;
+      active.has_page = true;
+    }
+    const auto offset = active.buf.size();
+    if (!offset && file_size >= target_psz / 2) {
+      active.buf = std::move(file_data);
+    } else {
+      active.buf.reserve(target_psz);
+      active.buf.insert(active.buf.end(), file_data.begin(), file_data.end());
+    }
+    std::vector<ExtentRecord> exts{ExtentRecord{active.page_id, offset, file_size}};
+    if (dedup) dedup->remember(file_size, out_content_sha256, exts);
+    if (progress_) progress_->advance(file_size, 1, archive_path);
+    return exts;
+  }
+
   Result<std::vector<ExtentRecord>> add_regular_file(
-      const fs::path& disk_path,
-      std::string_view archive_path,
+      const CollectedItem& item, std::string_view archive_path,
       const NativeMetadata& source,
       const CreateOptions& opts,
       DedupIndex* dedup,
       Sha256Digest& out_content_sha256) {
+    const auto& disk_path = item.disk_path;
+    if (auto pending = pending_.extract(&item); pending) {
+      auto data = pool_.receive(pending.mapped());
+      if (!data) return std::unexpected(data.error());
+      auto gid = ensure_group(data->category, opts.level_override, opts.page_size_override);
+      out_content_sha256 = data->digest;
+      return add_single_page_file(gid, archive_path, dedup, data->digest, std::move(data->bytes));
+    }
     const auto file_size = source.size;
-    auto rf = RandomAccessFile::open(disk_path, FileOpenMode::ReadOnly);
+    const bool large = file_size >= 8 * 1024 * 1024;
+    auto rf = RandomAccessFile::open(disk_path, FileOpenMode::ReadOnly,
+                                     large ? ReadPattern::Sequential : ReadPattern::Normal);
     if (!rf) return std::unexpected(rf.error());
     auto size = rf->size();
     if (!size) return std::unexpected(size.error());
     if (*size != file_size)
       return fail(ErrorCode::IoError, std::format("Input size changed: {}", archive_path));
+    if (large) rf->prefetch(0, 2 * 1024 * 1024);
     // Classify on the packing handle. Keep small files in one read.
     GroupCategory cat = GroupCategory::Uniform;
     std::vector<std::byte> file_data;
@@ -764,32 +861,7 @@ class PagePipelineWriter {
       }
       out_content_sha256 = sha256(file_data);
 
-      if (dedup) {
-        if (auto it = dedup->by_digest.find(out_content_sha256); it != dedup->by_digest.end()) {
-          if (progress_) progress_->advance(file_size, 1, archive_path);
-          return it->second;
-        }
-      }
-
-      auto& active = active_pages_[group_id];
-      if (!active.has_page) {
-        active.page_id = next_page_id_++;
-        active.has_page = true;
-        active.buf.reserve(target_psz);
-      } else if (active.buf.size() + file_data.size() > target_psz && !active.buf.empty()) {
-        if (auto f = flush_active_page(group_id); !f) return std::unexpected(f.error());
-        active.page_id = next_page_id_++;
-        active.has_page = true;
-        active.buf.reserve(target_psz);
-      }
-
-      const std::uint64_t off_in_page = active.buf.size();
-      const std::uint32_t pid = active.page_id;
-      active.buf.insert(active.buf.end(), file_data.begin(), file_data.end());
-      std::vector<ExtentRecord> exts{ExtentRecord{pid, off_in_page, file_size}};
-      if (dedup) dedup->remember(file_size, out_content_sha256, exts);
-      if (progress_) progress_->advance(file_size, 1, archive_path);
-      return exts;
+      return add_single_page_file(group_id, archive_path, dedup, out_content_sha256, std::move(file_data));
     }
 
     auto check_source = [&]() -> Result<void> {
@@ -805,7 +877,7 @@ class PagePipelineWriter {
     const bool prehash = dedup && dedup->sizes.contains(file_size);
     if (prehash) {
       Sha256Hasher hasher;
-      std::vector<std::byte> hbuf(1024 * 1024);
+      thread_local std::vector<std::byte> hbuf(1024 * 1024);
       std::uint64_t off = 0;
       while (off < file_size) {
         const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(hbuf.size(), file_size - off));
@@ -974,6 +1046,7 @@ class PagePipelineWriter {
   std::unordered_map<GroupCategory, std::uint32_t> group_by_cat_;
   std::unordered_map<std::uint32_t, ActivePage> active_pages_;
   ProgressTracker* progress_ = nullptr;
+  std::unordered_map<const CollectedItem*, std::future<Result<Prepared>>> pending_;
   // Join workers before destroying any state used by their tasks.
   BoundedThreadPool pool_;
 };
@@ -1000,7 +1073,9 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
   auto skip_opt = fs::weakly_canonical(abs_archive, ec);
   if (ec) return fail(ErrorCode::IoError, ec.message());
 
-  auto collected = collect_inputs(inputs, opts.path_opts, skip_opt, opts.capture_xattrs, opts.preview);
+  // A new output cannot be found in the tree before staging starts.
+  auto collected = collect_inputs(inputs, opts.path_opts, fs::exists(status) ? std::optional(skip_opt) : std::nullopt,
+                                  opts.capture_xattrs, opts.preview);
   if (!collected) return std::unexpected(collected.error());
 
   std::uint64_t total_bytes = 0;
@@ -1084,7 +1159,9 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
   std::vector<ArchiveEntry> entries;
   entries.reserve(collected->size());
 
-  for (auto& item : *collected) {
+  for (std::size_t i = 0; i < collected->size(); ++i) {
+    writer.prepare(std::span(*collected).subspan(i), opts);
+    auto& item = (*collected)[i];
     ArchiveEntry e;
     e.path = std::move(item.archive_path);
     e.kind = item.meta.kind;
@@ -1096,7 +1173,7 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> create_archive(
 
     if (e.kind == EntryKind::Regular) {
       auto exts = writer.add_regular_file(
-          item.disk_path, e.path, e.platform_meta, opts, opts.deduplicate ? &dedup : nullptr, e.content_sha256);
+          item, e.path, e.platform_meta, opts, opts.deduplicate ? &dedup : nullptr, e.content_sha256);
       if (!exts) {
         progress.finish();
         writer.wait_for_writes();
@@ -1171,11 +1248,36 @@ inline bool entry_matches_filters(std::string_view path, std::span<const std::st
   return false;
 }
 
-inline Result<std::vector<std::byte>> decode_single_page(
-    const OpenArchiveHandle& h, const PageRecord& p) {
-  std::vector<std::byte> stored(static_cast<std::size_t>(p.stored_size));
-  if (!stored.empty()) {
-    if (auto r = h.file.read_at(p.file_offset, stored); !r) return std::unexpected(r.error());
+// Mapping external files is opt-in: POSIX readers cannot prevent truncation.
+inline bool mapping_enabled(bool default_value) {
+  const char* setting = std::getenv("NAX_MMAP");
+  return setting ? std::string_view(setting) == "1" : default_value;
+}
+
+inline void prepare_page_reads(OpenArchiveHandle& h, bool pending, ReadPattern pattern) {
+  if (mapping_enabled(pending && h.file_size >= 1024 * 1024))
+    h.mapping = h.file.map_readonly(pattern);
+}
+
+struct DecodedPage {
+  std::vector<std::byte> owned;
+  std::span<const std::byte> mapped;
+  std::span<const std::byte> bytes() const noexcept {
+    return mapped.empty() ? std::span<const std::byte>(owned) : mapped;
+  }
+};
+
+inline Result<DecodedPage> decode_single_page(const OpenArchiveHandle& h, const PageRecord& p) {
+  DecodedPage page;
+  const auto view = h.mapping.bytes();
+  std::span<const std::byte> stored;
+  if (p.file_offset <= view.size() && p.stored_size <= view.size() - p.file_offset) {
+    stored = view.subspan(p.file_offset, p.stored_size);
+    page.mapped = stored;
+  } else {
+    page.owned.resize(p.stored_size);
+    if (auto r = h.file.read_at(p.file_offset, page.owned); !r) return std::unexpected(r.error());
+    stored = page.owned;
   }
   if ((p.flags & 1U) != 0) {
     if (!h.master_key) return fail(ErrorCode::PasswordRequired, "Password required for encrypted page");
@@ -1183,18 +1285,19 @@ inline Result<std::vector<std::byte>> decode_single_page(
         h.header.archive_uuid, p.group_id, p.page_id, static_cast<std::uint8_t>(p.codec), p.raw_size);
     auto dec = aead_decrypt(*h.master_key, p.nonce, aad, stored);
     if (!dec) return std::unexpected(dec.error());
-    stored = std::move(*dec);
+    page.mapped = {};
+    page.owned = std::move(*dec);
+    stored = page.owned;
   }
-  Result<std::vector<std::byte>> raw = p.codec == CodecId::Store && stored.size() == p.raw_size
-      ? Result<std::vector<std::byte>>(std::move(stored))
-      : decompress_page_payload(p.codec, stored, p.raw_size);
-  if (!raw) return std::unexpected(raw.error());
-  const auto sum = sha256(*raw);
-  if (sum != p.raw_sha256) {
-    return fail(ErrorCode::FormatError,
-                std::format("Page {} SHA-256 verification failed", p.page_id));
+  if (p.codec != CodecId::Store) {
+    auto raw = decompress_page_payload(p.codec, stored, p.raw_size);
+    if (!raw) return std::unexpected(raw.error());
+    page.mapped = {};
+    page.owned = std::move(*raw);
   }
-  return raw;
+  if (page.bytes().size() != p.raw_size || sha256(page.bytes()) != p.raw_sha256)
+    return fail(ErrorCode::FormatError, std::format("Page {} size or SHA-256 mismatch", p.page_id));
+  return page;
 }
 
 inline const ArchiveEntry* find_member(const ArchiveIndex& index, std::string_view name) {
@@ -1207,6 +1310,7 @@ export [[nodiscard]] inline Result<void> stream_member(const fs::path& archive, 
                                                        const ListOptions& opts, std::ostream& out) {
   auto h = open_nax_archive_v1(archive, opts.password, true, opts.allow_prompt);
   if (!h) return std::unexpected(h.error());
+  prepare_page_reads(*h, false, ReadPattern::Random);
   auto* entry = find_member(h->index, name);
   if (!entry) return fail(ErrorCode::NotFound, std::format("No such member: {}", name));
   if (entry->kind == EntryKind::Hardlink) entry = find_member(h->index, entry->link_target);
@@ -1218,7 +1322,7 @@ export [[nodiscard]] inline Result<void> stream_member(const fs::path& archive, 
   for (const auto& ex : entry->extents) {
     auto raw = decode_single_page(*h, *pages.at(ex.page_id));
     if (!raw) return std::unexpected(raw.error());
-    auto bytes = std::span(*raw).subspan(ex.offset_in_page, ex.length);
+    auto bytes = raw->bytes().subspan(ex.offset_in_page, ex.length);
     digest.update(bytes);
     if (!out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size()))
       return fail(ErrorCode::IoError, "Failed to write member to stdout");
@@ -1451,9 +1555,12 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
 
   StagingDirectory staging;
   if (auto r = staging.create(dest_root); !r) return std::unexpected(r.error());
+  StagingAccess access(staging.path);
   std::vector<fs::path> staged(planned.size());
   for (std::size_t i = 0; i < planned.size(); ++i)
     staged[i] = staging.path / std::to_string(i);
+
+  prepare_page_reads(*h, false, opts.filters.empty() ? ReadPattern::Normal : ReadPattern::Random);
 
   // Build page lookup
   std::unordered_map<std::uint32_t, const PageRecord*> page_map;
@@ -1478,6 +1585,7 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
   std::unordered_map<std::size_t, std::array<std::byte, 64>> head_hints;
   std::mutex hint_mu;
 
+  fs::path last_parent;
   for (std::size_t i = 0; i < planned.size(); ++i) {
     const auto* e = planned[i].entry;
     if (e->kind == EntryKind::Directory) {
@@ -1489,7 +1597,8 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
       continue;
     }
     const auto parent = planned[i].target_path.parent_path();
-    if (!parent.empty()) {
+    if (!parent.empty() && parent != last_parent) {
+      last_parent = parent;
       fs::create_directories(parent, ec);
       if (ec) return fail(ErrorCode::IoError, std::format("create_directories '{}': {}",
                                                          parent.string(), ec.message()));
@@ -1508,7 +1617,7 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
 
       // A single slice can create its own output without a separate open.
       if (e->extents.size() != 1) {
-        auto rf = RandomAccessFile::open(staged[i], FileOpenMode::CreateTruncateReadWrite);
+        auto rf = RandomAccessFile::open(staged[i], FileOpenMode::CreateTruncateReadWrite, ReadPattern::Normal, &access);
         if (!rf) return std::unexpected(rf.error());
         if (e->extents.size() > 1 && e->raw_size > 0) {
           if (auto tr = rf->truncate(e->raw_size); !tr) return std::unexpected(tr.error());
@@ -1541,10 +1650,10 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
 
   for (auto& [pid, tasks] : page_tasks) {
     const PageRecord* prec = page_map.at(pid);
-    pool.submit([&h, &planned, &staged, &head_hints, &hint_mu, &progress, prec, tasks = std::move(tasks)]() -> Result<void> {
+    pool.submit([&h, &planned, &staged, &access, &head_hints, &hint_mu, &progress, prec, tasks = std::move(tasks)]() -> Result<void> {
       auto raw_res = decode_single_page(*h, *prec);
       if (!raw_res) return std::unexpected(raw_res.error());
-      const auto& raw = *raw_res;
+      const auto raw = raw_res->bytes();
 
       for (const auto& t : tasks) {
         if (t.page_offset + t.length > raw.size()) {
@@ -1554,15 +1663,16 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
         const auto slice = std::span<const std::byte>(raw.data() + t.page_offset, static_cast<std::size_t>(t.length));
         const auto& out_path = staged[t.planned_idx];
         const auto mode = planned[t.planned_idx].entry->extents.size() == 1
-            ? FileOpenMode::CreateTruncateReadWrite : FileOpenMode::ReadWriteExisting;
-        auto wf = RandomAccessFile::open(out_path, mode);
+            ? FileOpenMode::CreateTruncateReadWrite : FileOpenMode::WriteExtent;
+        auto wf = RandomAccessFile::open(out_path, mode, ReadPattern::Normal, &access);
         if (!wf) return std::unexpected(wf.error());
         if (!slice.empty()) {
           if (auto w = wf->write_at(t.file_offset, slice); !w) return std::unexpected(w.error());
         }
         wf->close();
 
-        if (t.file_offset == 0 && !slice.empty()) {
+        const auto& metadata = planned[t.planned_idx].entry->platform_meta;
+        if (t.file_offset == 0 && !slice.empty() && !metadata.has_posix && metadata.has_win_attrs) {
           std::array<std::byte, 64> hint{};
           std::memcpy(hint.data(), slice.data(), std::min<std::size_t>(64, slice.size()));
           std::lock_guard lk(hint_mu);
@@ -1580,38 +1690,51 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
     return std::unexpected(*err);
   }
 
-  // CoW clone deduplicated regular files
+  // CoW clone deduplicated regular files. Sources are complete and never clones.
   for (std::size_t i = 0; i < planned.size(); ++i) {
     if (!is_cow_clone[i]) continue;
     const std::size_t src_i = cow_source_idx[i];
-    if (auto cr = clone_or_copy_file(staged[src_i], staged[i]); !cr) {
-      progress.finish();
-      return std::unexpected(cr.error());
-    }
-    if (auto it = head_hints.find(src_i); it != head_hints.end()) {
-      head_hints[i] = it->second;
-    }
-    progress.advance(planned[i].entry->raw_size, 1, planned[i].entry->path);
+    pool.submit([&, i, src_i]() -> Result<void> {
+      if (auto cr = clone_or_copy_file(staged[src_i], staged[i]); !cr)
+        return std::unexpected(cr.error());
+      progress.advance(planned[i].entry->raw_size, 1, planned[i].entry->path);
+      return {};
+    });
+    if (auto it = head_hints.find(src_i); it != head_hints.end()) head_hints[i] = it->second;
+  }
+  pool.wait_all();
+  if (auto err = pool.take_error()) {
+    progress.finish();
+    return std::unexpected(*err);
   }
 
   // Read back every staged file before replacing any existing destination.
   for (std::size_t i = 0; i < planned.size(); ++i) {
     const auto* e = planned[i].entry;
     if (e->kind != EntryKind::Regular) continue;
-    pool.submit([&staged, i, e]() -> Result<void> {
-      auto rf = RandomAccessFile::open(staged[i], FileOpenMode::ReadOnly);
+    pool.submit([&staged, &access, i, e]() -> Result<void> {
+      auto rf = RandomAccessFile::open(staged[i], FileOpenMode::ReadOnly, ReadPattern::Normal, &access);
       if (!rf) return std::unexpected(rf.error());
       auto size = rf->size();
       if (!size) return std::unexpected(size.error());
       if (*size != e->raw_size) return fail(ErrorCode::FormatError, "Extracted file size mismatch");
       Sha256Hasher hasher;
-      std::vector<std::byte> buf(std::min<std::uint64_t>(*size, 256 * 1024));
-      std::uint64_t off = 0;
-      while (off < *size) {
-        auto chunk = std::span(buf).first(std::min<std::uint64_t>(buf.size(), *size - off));
-        if (auto r = rf->read_at(off, chunk); !r) return std::unexpected(r.error());
-        hasher.update(chunk);
-        off += chunk.size();
+      FileMapping mapping;
+      if (*size >= 8 * 1024 * 1024 && mapping_enabled(true))
+        mapping = rf->map_readonly(ReadPattern::Sequential);
+      if (*size && mapping.bytes().size() == *size) {
+        hasher.update(mapping.bytes());
+      } else {
+        thread_local std::vector<std::byte> buf;
+        if (buf.size() < *size && buf.size() < 256 * 1024)
+          buf.resize(std::min<std::uint64_t>(*size, 256 * 1024));
+        std::uint64_t off = 0;
+        while (off < *size) {
+          auto chunk = std::span(buf).first(std::min<std::uint64_t>(buf.size(), *size - off));
+          if (auto r = rf->read_at(off, chunk); !r) return std::unexpected(r.error());
+          hasher.update(chunk);
+          off += chunk.size();
+        }
       }
       if (hasher.finalize() != e->content_sha256)
         return fail(ErrorCode::FormatError,
@@ -1657,16 +1780,18 @@ export [[nodiscard]] inline Result<std::size_t> extract_archive(
       continue;
     }
     if (planned[i].entry->kind == EntryKind::Hardlink) continue;
-    std::span<const std::byte> hint;
-    if (auto it = head_hints.find(i); it != head_hints.end()) {
-      hint = it->second;
-    }
-    if (auto r = apply_native_metadata(planned[i].target_path, planned[i].entry->platform_meta,
-                                       hint, opts.preserve_privileged_perms, opts.restore_xattrs);
-        !r) {
-      progress.finish();
-      return std::unexpected(r.error());
-    }
+    pool.submit([&, i]() -> Result<void> {
+      std::span<const std::byte> hint;
+      const auto& hints = head_hints;
+      if (auto it = hints.find(i); it != hints.end()) hint = it->second;
+      return apply_native_metadata(planned[i].target_path, planned[i].entry->platform_meta,
+                                   hint, opts.preserve_privileged_perms, opts.restore_xattrs);
+    });
+  }
+  pool.wait_all();
+  if (auto err = pool.take_error()) {
+    progress.finish();
+    return std::unexpected(*err);
   }
 
   std::sort(dir_indices.begin(), dir_indices.end(), [&](std::size_t a, std::size_t b) {
@@ -1699,8 +1824,9 @@ inline Result<VerifyReport> verify_contents(const OpenArchiveHandle& archive,
   std::unordered_map<std::uint32_t, const PageRecord*> page_map;
   for (const auto& p : archive.index.pages) page_map.emplace(p.page_id, &p);
 
-  // Hash solid-page slices together. Stream split files in logical order with
-  // at most one decoded page per worker, including after sparse-ID compaction.
+  // Hash solid-page slices together. Stream split files in logical order,
+  // including after sparse-ID compaction.
+  std::size_t split_count = 0;
   std::unordered_map<std::uint32_t, std::vector<const ArchiveEntry*>> slices;
   std::unordered_set<std::uint32_t> streamed;
   for (const auto& e : archive.index.entries) {
@@ -1710,6 +1836,7 @@ inline Result<VerifyReport> verify_contents(const OpenArchiveHandle& archive,
     } else if (e.extents.size() == 1) {
       slices[e.extents.front().page_id].push_back(&e);
     } else {
+      ++split_count;
       for (const auto& ex : e.extents) streamed.insert(ex.page_id);
     }
   }
@@ -1727,8 +1854,8 @@ inline Result<VerifyReport> verify_contents(const OpenArchiveHandle& archive,
         for (const auto* e : it->second) {
           const auto& ex = e->extents.front();
           if (!previous || previous->offset_in_page != ex.offset_in_page || previous->length != ex.length) {
-            digest = ex.offset_in_page == 0 && ex.length == raw->size()
-                ? p.raw_sha256 : sha256(std::span(*raw).subspan(ex.offset_in_page, ex.length));
+            digest = ex.offset_in_page == 0 && ex.length == raw->bytes().size()
+                ? p.raw_sha256 : sha256(raw->bytes().subspan(ex.offset_in_page, ex.length));
             previous = &ex;
           }
           if (digest != e->content_sha256)
@@ -1741,19 +1868,44 @@ inline Result<VerifyReport> verify_contents(const OpenArchiveHandle& archive,
   }
   for (const auto& e : archive.index.entries) {
     if (e.kind != EntryKind::Regular || e.extents.size() < 2) continue;
-    pool.submit([&archive, &e, &progress, &page_map]() -> Result<void> {
+    // A lone large file otherwise serializes both page and file SHA-256.
+    // Decode ahead in a bounded window while consuming digests in order.
+    auto verify_file = [&archive, &e, &progress, &page_map](BoundedThreadPool* workers,
+                                                           std::size_t window) -> Result<void> {
       Sha256Hasher digest;
+      std::deque<std::future<Result<DecodedPage>>> ready;
+      std::size_t next = 0;
       for (const auto& ex : e.extents) {
-        const auto& p = *page_map.at(ex.page_id);
-        auto raw = decode_single_page(archive, p);
+        while (workers && ready.size() < window && next < e.extents.size()) {
+          const auto* page = page_map.at(e.extents[next++].page_id);
+          ready.push_back(workers->schedule<DecodedPage>([&archive, page] {
+            return decode_single_page(archive, *page);
+          }));
+        }
+        auto raw = workers ? workers->receive(ready.front())
+                           : decode_single_page(archive, *page_map.at(ex.page_id));
+        if (workers) ready.pop_front();
         if (!raw) return std::unexpected(raw.error());
-        digest.update(std::span(*raw).subspan(ex.offset_in_page, ex.length));
+        digest.update(raw->bytes().subspan(ex.offset_in_page, ex.length));
         progress.advance(ex.length, 1, e.path);
       }
       if (digest.finalize() != e.content_sha256)
         return fail(ErrorCode::FormatError, std::format("File digest mismatch: {}", e.path));
       return {};
-    });
+    };
+    if (split_count == 1 && nthreads > 1 && e.raw_size >= 8 * 1024 * 1024 &&
+        std::all_of(e.extents.begin(), e.extents.end(), [&](const auto& ex) {
+          const auto* page = page_map.at(ex.page_id);
+          return page->raw_size <= 16 * 1024 * 1024 && page->stored_size <= 16 * 1024 * 1024 + 16;
+        })) {
+      if (auto r = verify_file(&pool, std::min<std::size_t>(4, nthreads)); !r) {
+        pool.wait_all();
+        progress.finish();
+        return std::unexpected(r.error());
+      }
+    } else {
+      pool.submit([verify_file] { return verify_file(nullptr, 0); });
+    }
   }
   pool.wait_all();
   progress.finish();
@@ -1772,6 +1924,7 @@ export [[nodiscard]] inline Result<VerifyReport> verify_archive(
   auto h = open_nax_archive_v1(archive_path, password, true, allow_prompt);
   if (!h) return std::unexpected(h.error());
 
+  prepare_page_reads(*h, false, ReadPattern::Normal);
   return verify_contents(*h, threads, quiet);
 }
 
@@ -1779,6 +1932,7 @@ inline Result<ArchiveInfoSummary> check_pending_archive(const fs::path& path, co
                                           std::size_t threads) {
   auto h = open_archive_impl(path, std::nullopt, true, false, key);
   if (!h) return std::unexpected(h.error());
+  prepare_page_reads(*h, true, ReadPattern::Normal);
   auto report = verify_contents(*h, threads, true);
   if (!report) return std::unexpected(report.error());
   return summarize_archive(*h);
@@ -1891,7 +2045,9 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> append_archive(
       hdr.has_encrypted_data(), opts.threads, max_pid,
       std::move(index.groups), std::move(index.pages), &progress);
 
-  for (auto& item : *collected) {
+  for (std::size_t i = 0; i < collected->size(); ++i) {
+    writer.prepare(std::span(*collected).subspan(i), opts);
+    auto& item = (*collected)[i];
     ArchiveEntry e;
     e.path = std::move(item.archive_path);
     e.kind = item.meta.kind;
@@ -1903,7 +2059,7 @@ export [[nodiscard]] inline Result<ArchiveInfoSummary> append_archive(
 
     if (e.kind == EntryKind::Regular) {
       auto exts = writer.add_regular_file(
-          item.disk_path, e.path, e.platform_meta, opts, opts.deduplicate ? &dedup : nullptr, e.content_sha256);
+          item, e.path, e.platform_meta, opts, opts.deduplicate ? &dedup : nullptr, e.content_sha256);
       if (!exts) {
         progress.finish();
         writer.wait_for_writes();

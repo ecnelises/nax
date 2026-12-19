@@ -11,6 +11,7 @@ module;
 #include <filesystem>
 #include <format>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -38,11 +39,14 @@ module;
 #  include <pwd.h>
 #  include <sys/ioctl.h>
 #  include <sys/stat.h>
+#  include <sys/mman.h>
 #  include <sys/types.h>
 #  include <termios.h>
 #  include <unistd.h>
 #  if defined(__APPLE__)
 #    include <sys/clonefile.h>
+#    include <sys/attr.h>
+#    include <sys/vnode.h>
 #    include <sys/xattr.h>
 #  elif defined(__linux__)
 #    include <linux/fs.h>
@@ -139,6 +143,52 @@ export enum class FileOpenMode {
   CreateTruncateReadWrite,
   CreateExclusive,
   ReadWriteExisting,
+  WriteExtent,
+};
+
+export enum class ReadPattern { Normal, Sequential, Random };
+
+// The view owns its mapping independently of the file descriptor.
+export class FileMapping {
+  struct Unmap {
+    std::size_t length = 0;
+    void operator()(void* address) const noexcept {
+#if defined(_WIN32)
+      UnmapViewOfFile(address);
+#else
+      ::munmap(address, length);
+#endif
+    }
+  };
+  std::unique_ptr<void, Unmap> view_{nullptr, Unmap{}};
+ public:
+  FileMapping() = default;
+  FileMapping(void* address, std::size_t n) : view_(address, Unmap{n}) {}
+  [[nodiscard]] std::span<const std::byte> bytes() const noexcept {
+    return {static_cast<const std::byte*>(view_.get()), view_ ? view_.get_deleter().length : 0};
+  }
+};
+
+// Reuse a descriptor for the private, flat staging directory. A failed
+// directory open falls back to full paths (also used by Win32).
+export class StagingAccess {
+  friend class RandomAccessFile;
+#if !defined(_WIN32)
+  int fd_ = -1;
+#endif
+ public:
+  explicit StagingAccess([[maybe_unused]] const fs::path& dir) {
+#if !defined(_WIN32)
+    fd_ = ::open(dir.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+#endif
+  }
+  StagingAccess(const StagingAccess&) = delete;
+  StagingAccess& operator=(const StagingAccess&) = delete;
+  ~StagingAccess() {
+#if !defined(_WIN32)
+    if (fd_ >= 0) ::close(fd_);
+#endif
+  }
 };
 
 export class RandomAccessFile {
@@ -170,7 +220,9 @@ export class RandomAccessFile {
     return *this;
   }
 
-  [[nodiscard]] static Result<RandomAccessFile> open(const fs::path& path, FileOpenMode mode) {
+  [[nodiscard]] static Result<RandomAccessFile> open(
+      const fs::path& path, FileOpenMode mode, ReadPattern pattern = ReadPattern::Normal,
+      [[maybe_unused]] const StagingAccess* staging = nullptr) {
     RandomAccessFile f;
 #if defined(_WIN32)
     DWORD access = GENERIC_READ;
@@ -178,12 +230,16 @@ export class RandomAccessFile {
     if (mode == FileOpenMode::CreateTruncateReadWrite || mode == FileOpenMode::CreateExclusive) {
       access = GENERIC_READ | GENERIC_WRITE;
       disp = mode == FileOpenMode::CreateExclusive ? CREATE_NEW : CREATE_ALWAYS;
-    } else if (mode == FileOpenMode::ReadWriteExisting) {
+    } else if (mode == FileOpenMode::ReadWriteExisting || mode == FileOpenMode::WriteExtent) {
       access = GENERIC_READ | GENERIC_WRITE;
       disp = OPEN_EXISTING;
     }
-    HANDLE h = CreateFileW(path.c_str(), access, FILE_SHARE_READ, nullptr, disp,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD flags = FILE_ATTRIBUTE_NORMAL;
+    if (pattern == ReadPattern::Sequential) flags |= FILE_FLAG_SEQUENTIAL_SCAN;
+    if (pattern == ReadPattern::Random) flags |= FILE_FLAG_RANDOM_ACCESS;
+    // Multiple page workers may write disjoint extents of the same staging file.
+    const DWORD share = FILE_SHARE_READ | (mode == FileOpenMode::WriteExtent ? FILE_SHARE_WRITE : 0);
+    HANDLE h = CreateFileW(path.c_str(), access, share, nullptr, disp, flags, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
       return std::unexpected(win32_error(ErrorCode::IoError, std::format("open '{}'", path.string())));
     }
@@ -192,19 +248,69 @@ export class RandomAccessFile {
     int flags = O_RDONLY;
     if (mode == FileOpenMode::CreateTruncateReadWrite || mode == FileOpenMode::CreateExclusive) {
       flags = O_RDWR | O_CREAT | (mode == FileOpenMode::CreateExclusive ? O_EXCL : O_TRUNC);
-    } else if (mode == FileOpenMode::ReadWriteExisting) {
+    } else if (mode == FileOpenMode::ReadWriteExisting || mode == FileOpenMode::WriteExtent) {
       flags = O_RDWR;
     }
 #  ifdef O_CLOEXEC
     flags |= O_CLOEXEC;
 #  endif
-    int fd = ::open(path.c_str(), flags, 0644);
+    int fd = staging && staging->fd_ >= 0
+        ? ::openat(staging->fd_, path.filename().c_str(), flags | O_NOFOLLOW, 0644)
+        : ::open(path.c_str(), flags, 0644);
     if (fd < 0) {
       return std::unexpected(errno_error(ErrorCode::IoError, std::format("open '{}'", path.string())));
     }
     f.handle_ = fd;
+#  if defined(__APPLE__)
+    if (pattern != ReadPattern::Normal) ::fcntl(fd, F_RDAHEAD, pattern == ReadPattern::Sequential ? 1 : 0);
+    if (pattern == ReadPattern::Sequential) {
+      const auto* setting = std::getenv("NAX_NOCACHE");
+      if (setting && std::string_view(setting) == "1") ::fcntl(fd, F_NOCACHE, 1);
+    }
+#  elif defined(POSIX_FADV_SEQUENTIAL) && defined(POSIX_FADV_RANDOM)
+    if (pattern != ReadPattern::Normal)
+      ::posix_fadvise(fd, 0, 0, pattern == ReadPattern::Sequential ? POSIX_FADV_SEQUENTIAL : POSIX_FADV_RANDOM);
+#  else
+    (void)pattern;
+#  endif
 #endif
     return f;
+  }
+
+  // Hints are best effort. Never bypass the cache for pending archive verification.
+  void prefetch(std::uint64_t offset, std::size_t length) const noexcept {
+#if defined(__APPLE__)
+    struct radvisory advice{static_cast<off_t>(offset), static_cast<int>(std::min<std::size_t>(length, INT32_MAX))};
+    ::fcntl(handle_, F_RDADVISE, &advice);
+#elif !defined(_WIN32) && defined(POSIX_FADV_WILLNEED)
+    ::posix_fadvise(handle_, offset, length, POSIX_FADV_WILLNEED);
+#else
+    (void)offset;
+    (void)length;
+#endif
+  }
+
+  [[nodiscard]] FileMapping map_readonly(ReadPattern pattern = ReadPattern::Normal) const {
+    const auto length = size();
+    if (!length || !*length || *length > PTRDIFF_MAX) return {};
+#if defined(_WIN32)
+    (void)pattern;
+    HANDLE mapping = CreateFileMappingW(handle_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping) return {};
+    void* address = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, *length);
+    CloseHandle(mapping);
+    if (!address) return {};
+#else
+    void* address = ::mmap(nullptr, *length, PROT_READ, MAP_PRIVATE, handle_, 0);
+    if (address == MAP_FAILED) return {};
+#  if defined(MADV_SEQUENTIAL) && defined(MADV_RANDOM)
+    if (pattern != ReadPattern::Normal)
+      ::madvise(address, *length, pattern == ReadPattern::Sequential ? MADV_SEQUENTIAL : MADV_RANDOM);
+#  else
+    (void)pattern;
+#  endif
+#endif
+    return FileMapping(address, *length);
   }
 
   [[nodiscard]] bool is_open() const noexcept {
@@ -567,8 +673,103 @@ inline std::optional<gid_t> lookup_gid(const std::string& name) {
 }
 #endif
 
+export struct DirectoryItem {
+  fs::path path;
+#if defined(__APPLE__)
+  std::optional<struct stat> attributes;
+#endif
+};
+
+#if defined(__APPLE__)
+// Darwin packs requested attributes in bitmap order with 4-byte alignment.
+// Request only regular file attributes. Fall back to lstat for all other types.
+#pragma pack(push, 4)
+struct BulkFile {
+  std::uint32_t length;
+  attribute_set_t returned;
+  attrreference_t name;
+  dev_t device;
+  fsobj_type_t type;
+  timespec created, modified;
+  uid_t owner;
+  gid_t group;
+  std::uint32_t mode, flags;
+  std::uint64_t inode;
+  std::uint32_t links;
+  off_t size;
+};
+#pragma pack(pop)
+
+inline bool bulk_directory(int fd, const fs::path& dir, std::vector<DirectoryItem>& items) {
+  struct attrlist request{};
+  request.bitmapcount = ATTR_BIT_MAP_COUNT;
+  request.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE |
+      ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_OWNERID | ATTR_CMN_GRPID | ATTR_CMN_ACCESSMASK |
+      ATTR_CMN_FLAGS | ATTR_CMN_FILEID;
+  request.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_DATALENGTH;
+  auto buffer = std::make_unique_for_overwrite<std::byte[]>(65536);
+  for (;;) {
+    int count = ::getattrlistbulk(fd, &request, buffer.get(), 65536, FSOPT_PACK_INVAL_ATTRS);
+    if (count <= 0) return count == 0;
+    std::size_t offset = 0;
+    while (count--) {
+      // Directory records omit file-only fields even with PACK_INVAL_ATTRS.
+      BulkFile row{};
+      if (sizeof(row.length) > 65536 - offset) return false;
+      std::memcpy(&row.length, buffer.get() + offset, sizeof(row.length));
+      if (row.length < offsetof(BulkFile, links) || row.length > 65536 - offset) return false;
+      std::memcpy(&row, buffer.get() + offset, std::min<std::size_t>(row.length, sizeof(row)));
+      if (!(row.returned.commonattr & ATTR_CMN_NAME) || row.name.attr_dataoffset < 0) return false;
+      auto start = offsetof(BulkFile, name) + static_cast<std::size_t>(row.name.attr_dataoffset);
+      auto len = row.name.attr_length;
+      if (start >= row.length || len < 2 || len > row.length - start) return false;
+      const char* name = reinterpret_cast<const char*>(buffer.get() + offset + start);
+      if (name[len - 1] != 0) return false;
+      DirectoryItem item{dir / name, std::nullopt};
+      if (start >= sizeof(row) && row.type == VREG && (row.returned.commonattr & request.commonattr) == request.commonattr &&
+          (row.returned.fileattr & request.fileattr) == request.fileattr) {
+        auto& st = item.attributes.emplace();
+        st.st_dev = row.device;
+        st.st_ino = row.inode;
+        st.st_mode = S_IFREG | (row.mode & 07777);
+        st.st_nlink = row.links;
+        st.st_size = row.size;
+        st.st_birthtimespec = row.created;
+        st.st_mtimespec = row.modified;
+        st.st_uid = row.owner;
+        st.st_gid = row.group;
+        st.st_flags = row.flags;
+      }
+      items.push_back(std::move(item));
+      offset += row.length;
+    }
+  }
+}
+#endif
+
+export inline Result<std::vector<DirectoryItem>> list_directory(const fs::path& dir) {
+  std::vector<DirectoryItem> items;
+#if defined(__APPLE__)
+  int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd >= 0) {
+    bool ok = bulk_directory(fd, dir, items);
+    ::close(fd);
+    if (ok) return items;
+    items.clear();
+  }
+#endif
+  std::error_code ec;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    DirectoryItem item{};
+    item.path = it->path();
+    items.push_back(std::move(item));
+  }
+  if (ec) return fail(ErrorCode::IoError, std::format("directory_iterator '{}': {}", dir.string(), ec.message()));
+  return items;
+}
+
 export [[nodiscard]] inline Result<NativeMetadata> read_native_metadata(
-    const fs::path& p, bool capture_xattrs = true) {
+    const fs::path& p, bool capture_xattrs = true, [[maybe_unused]] const DirectoryItem* item = nullptr) {
   NativeMetadata meta;
 #if defined(_WIN32)
   WIN32_FILE_ATTRIBUTE_DATA fad{};
@@ -610,6 +811,10 @@ export [[nodiscard]] inline Result<NativeMetadata> read_native_metadata(
   return meta;
 #else
   struct stat st{};
+#  if defined(__APPLE__)
+  if (item && item->attributes) st = *item->attributes;
+  else
+#  endif
   if (::lstat(p.c_str(), &st) != 0) {
     return std::unexpected(errno_error(ErrorCode::IoError, std::format("lstat '{}'", p.string())));
   }

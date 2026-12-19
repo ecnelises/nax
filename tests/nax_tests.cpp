@@ -21,12 +21,14 @@
 #  include <unistd.h>
 #  if defined(__APPLE__)
 #    include <sys/xattr.h>
+#    include <sys/mount.h>
 #  elif defined(__linux__)
 #    include <sys/xattr.h>
 #  endif
 #endif
 
 import nax.core;
+import nax.cpu;
 import nax.platform;
 import nax.crypto;
 import nax.codec;
@@ -102,6 +104,79 @@ static bool test_runtime_unwind() {
     return true;
   }
   return false;
+}
+
+static bool test_platform_fast_paths() {
+  // Compare every byte class, unaligned loads, short tails and boundary ratios.
+  std::array<unsigned char, 259> input{};
+  for (unsigned value = 0; value < 256; ++value) {
+    for (std::size_t n : {1, 8, 9, 10, 15, 16, 31, 32, 63, 64, 65, 127, 257}) {
+      input.fill('a');
+      for (std::size_t i = 1; i <= n; i += 9) input[i] = static_cast<unsigned char>(value);
+      auto* p = input.data() + 1;
+      std::size_t bad = 0;
+      for (std::size_t i = 0; i < n; ++i) {
+        auto x = p[i];
+        if ((x < 32 && x != 9 && x != 10 && x != 13) || x == 127) ++bad;
+      }
+      CHECK(cpu::text_sample(p, n) == (value != 0 && bad <= n / 10));
+      input[n] = 0;
+      CHECK(!cpu::text_sample(p, n));
+    }
+  }
+  // Exactly 90% printable, including allowed whitespace and high bytes.
+  // Put the rejected byte in each possible lane and exercise short tails.
+  alignas(8) std::array<unsigned char, 88> lanes{};
+  for (unsigned offset = 0; offset < 8; ++offset) {
+    auto* p = lanes.data() + offset;
+    for (unsigned lane = 0; lane < 8; ++lane) {
+      lanes.fill(0xff);
+      for (unsigned j = 0; j < 8; ++j) {
+        p[j * 8 + lane] = j % 2 ? 127 : 1;
+        p[j * 8 + (lane + 1) % 8] = std::array{9, 10, 13}[j % 3];
+      }
+      CHECK(cpu::text_sample(p, 80));
+      CHECK(!cpu::text_sample(p, 79));
+      p[16 + lane] = 0;
+      CHECK(!cpu::text_sample(p, 80));
+    }
+  }
+  CHECK(!cpu::text_sample(nullptr, 0));
+  TempDirGuard tmp("platform");
+  auto bytes = make_random_bytes(65539, 91);
+  write_bytes_file(tmp.dir / "payload", bytes);
+  auto file = RandomAccessFile::open(tmp.dir / "payload", FileOpenMode::ReadOnly, ReadPattern::Sequential);
+  CHECK(file);
+  file->prefetch(0, bytes.size());
+  auto map = file->map_readonly(ReadPattern::Random);
+  file->close();
+  CHECK(map.bytes().size() == bytes.size() && std::equal(bytes.begin(), bytes.end(), map.bytes().begin()));
+  map = {};
+  CHECK(file->map_readonly().bytes().empty());
+  write_text_file(tmp.dir / "empty", "");
+  auto empty = RandomAccessFile::open(tmp.dir / "empty", FileOpenMode::ReadOnly);
+  CHECK(empty && empty->map_readonly().bytes().empty());
+  for (int i = 0; i < 600; ++i) write_text_file(tmp.dir / std::to_string(i), "row");
+  fs::create_directory(tmp.dir / "sub");
+  auto items = list_directory(tmp.dir);
+  CHECK(items && items->size() == 603);
+#if defined(__APPLE__)
+  struct statfs volume{};
+  const bool apfs = ::statfs(tmp.dir.c_str(), &volume) == 0 && std::string_view(volume.f_fstypename) == "apfs";
+#endif
+  for (const auto& item : *items) {
+#if defined(__APPLE__)
+    if (apfs && item.path.filename() == "payload") CHECK(item.attributes.has_value());
+#endif
+    auto fast = read_native_metadata(item.path, false, &item);
+    auto slow = read_native_metadata(item.path, false);
+    CHECK(fast && slow && fast->kind == slow->kind && fast->size == slow->size);
+    CHECK(fast->mtime_ns == slow->mtime_ns && fast->btime_ns == slow->btime_ns);
+    CHECK(fast->dev == slow->dev && fast->ino == slow->ino && fast->nlink == slow->nlink);
+    CHECK(fast->uid == slow->uid && fast->gid == slow->gid && fast->posix_mode == slow->posix_mode);
+    CHECK(fast->bsd_flags == slow->bsd_flags);
+  }
+  return true;
 }
 
 static bool test_classifier_and_entropy() {
@@ -201,6 +276,20 @@ static bool test_multigroup_solid_and_multipage_roundtrip() {
 
   auto got_tiny = read_entire_file(root / "tiny" / "file_42.txt");
   CHECK(got_tiny.has_value());
+
+  // Error propagation must also drain outstanding page decodes.
+  auto handle = open_nax_archive_v1(nax_file, std::nullopt, true);
+  CHECK(handle);
+  auto offset = handle->index.pages.at(8).file_offset;
+  handle->file.close();
+  auto rw = RandomAccessFile::open(nax_file, FileOpenMode::ReadWriteExisting);
+  std::array<std::byte, 1> damage{};
+  CHECK(rw && rw->read_at(offset, damage));
+  damage[0] ^= std::byte{1};
+  CHECK(rw->write_at(offset, damage));
+  rw->close();
+  CHECK(!verify_archive(nax_file, std::nullopt, 1, true));
+  CHECK(!verify_archive(nax_file, std::nullopt, 4, true));
   return true;
 }
 
@@ -1161,7 +1250,8 @@ int main() {
     const char* name;
     bool (*fn)();
   };
-  const std::array<TestCase, 21> cases{{
+  const std::array<TestCase, 22> cases{{
+      {"platform_fast_paths", test_platform_fast_paths},
       {"runtime_unwind", test_runtime_unwind},
       {"v1_extensions", test_v1_extensions},
       {"append_settings", test_append_settings},
