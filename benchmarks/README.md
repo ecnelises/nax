@@ -1,11 +1,11 @@
 # CLI benchmark
 
 ```sh
-python3 benchmarks/run.py build/portable/nax
+python3 benchmarks/run.py build/portable/nax --runs 9
 ```
 
-Requires Python 3.9+ and a `tar` with `--zstd` support. Use `--runs 9` to
-increase the sample count. CI runs `--quick` on smaller inputs to check
+Requires Python 3.9+ and a `tar` with `--zstd` support. Use `--baseline
+/path/to/older/nax` to include an earlier build. CI runs `--quick` on smaller inputs to check
 correctness without gating on speed.
 
 Each tool creates an archive, restores it to an empty directory, then
@@ -17,21 +17,29 @@ copies of the same 1 MiB random file.
 
 ## Local results
 
-Apple Silicon, macOS 27.2, nax 0.1.0 portable, bsdtar 3.5.3 with libarchive
-3.7.4 and zstd 1.5.8. Each cell is the median of five runs after one
-warmup. Tool order alternates. The filesystem cache is left warm.
+Apple Silicon, macOS 27.2, portable builds, bsdtar 3.5.3 with libarchive
+3.7.4. Median of nine runs after one warmup, rotating tool order with warm
+filesystem caches. Baseline is `945d995`. The extra source sample used
+172 files from Homebrew LLVM 21's `include/llvm/IR` in place of generated data.
 
 | Dataset | Tool | Archive bytes | Create ms | Restore ms | One file ms |
 |---|---|---:|---:|---:|---:|
-| Text, 7.5 MiB | nax | 2,040,315 | 96.11 | 127.19 | 10.59 |
-| | tar --zstd | 2,092,306 | 57.75 | 62.83 | 14.34 |
-| Random, 32 MiB | nax | 33,572,606 | 45.53 | 35.52 | 14.37 |
-| | tar --zstd | 33,595,019 | 32.66 | 28.57 | 19.32 |
-| Duplicates, 32 MiB | nax | 1,065,590 | 34.60 | 28.17 | 6.62 |
-| | tar --zstd | 3,495,206 | 18.75 | 19.32 | 13.61 |
+| Text, 7.5 MiB | baseline | 2,040,328 | 85.62 | 111.88 | 9.52 |
+| | nax | 1,816,037 | 40.06 | 86.91 | 5.74 |
+| | tar --zstd | 2,093,406 | 55.43 | 60.28 | 13.83 |
+| Random, 32 MiB | baseline | 33,572,606 | 42.30 | 32.03 | 13.17 |
+| | nax | 33,572,863 | 27.98 | 13.91 | 7.13 |
+| | tar --zstd | 33,595,128 | 40.51 | 27.18 | 19.09 |
+| Duplicates, 32 MiB | baseline | 1,065,590 | 31.64 | 27.45 | 6.18 |
+| | nax | 1,065,591 | 20.79 | 14.37 | 6.01 |
+| | tar --zstd | 3,495,292 | 20.25 | 19.49 | 12.60 |
+| LLVM IR, 9.1 MiB | baseline | 1,077,788 | 49.93 | 45.97 | 7.88 |
+| | nax | 1,118,298 | 26.94 | 32.45 | 5.65 |
+| | tar --zstd | 1,312,839 | 30.42 | 27.65 | 12.32 |
 
-On these inputs, tar completed creation and full restores sooner. Nax
-was faster for the selected file and used less space for duplicate files.
-Times include process startup and each CLI's default compression settings.
-Nax also reopens and verifies new archives and reads back restored data.
-The benchmark measures that work and does not add a verification pass to tar.
+At Zstd level 9, 512 KiB text pages cut creation time on both text inputs.
+The generated archive shrank 11%, while the LLVM archive grew 3.8%.
+Use `--page-size 4M` to try a larger compression window on related source files.
+
+Times include startup and default settings. Nax reopens and verifies new
+archives and reads back restored files. Tar runs without an extra verification pass.

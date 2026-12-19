@@ -168,12 +168,12 @@ export [[nodiscard]] inline GroupRecord make_default_group(
     case GroupCategory::StoreMedia:
       g.default_codec = CodecId::Store;
       g.codec_level = 0;
-      g.target_page_size = 16U * 1024U * 1024U;
+      g.target_page_size = 4U * 1024U * 1024U;
       break;
     case GroupCategory::TextHigh:
       g.default_codec = CodecId::Zstd;
       g.codec_level = (level_override >= 1) ? level_override : 9;
-      g.target_page_size = 4U * 1024U * 1024U;
+      g.target_page_size = 512U * 1024U;
       break;
     case GroupCategory::FastBinary:
       g.default_codec = CodecId::Zstd;

@@ -25,7 +25,7 @@
   - 未加密 `Store` 组 Page 按 `16 KiB` 对齐，压缩/加密 Page 按 `64 B` 对齐。
   - 元数据采用可扩展的 TLV（Tag-Length-Value）编码 + 去重 `.strtab` 字符串表。
 - **智能文件分组（Magic + 信息熵采样）**
-  - 自动探测前 `4 KiB` 文件头魔数与 Shannon 信息熵：媒体/已压缩/高熵数据（`> 7.65 bits/byte`）自动归入 `.store`（不压缩）；ELF/Mach-O/PE 归入 `.binary`（Zstd-3）；源码/文本归入 `.text`（Zstd-9 固实分页）；其余归入 `.data`（Zstd-3）。
+  - 自动探测前 `4 KiB` 文件头魔数与 Shannon 信息熵：媒体/已压缩/高熵数据（`> 7.65 bits/byte`）自动归入 `.store`（不压缩，4 MiB 分页）；ELF/Mach-O/PE 归入 `.binary`（Zstd-3）；源码/文本归入 `.text`（Zstd-9，512 KiB 固实分页）；其余归入 `.data`（Zstd-3）。
   - 若某压缩后 Page 体积不降反增，自动降级为 `Store` 存储。
 - **全文件内容去重（Deduplication）与多核并行**
   - 创建和追加时，只有已收录同大小文件的跨页输入才预读计算摘要。首次出现的大小在分页时同步计算 SHA-256，追加时也考虑旧索引中的文件。只有摘要匹配才复用数据。

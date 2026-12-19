@@ -105,6 +105,10 @@ static bool test_runtime_unwind() {
 }
 
 static bool test_classifier_and_entropy() {
+  const auto text = make_default_group(0, GroupCategory::TextHigh);
+  CHECK(text.codec_level == 9 && text.target_page_size == 512 * 1024);
+  CHECK(make_default_group(0, GroupCategory::StoreMedia).target_page_size == 4 * 1024 * 1024);
+  CHECK(make_default_group(0, GroupCategory::TextHigh, 1, 4096).target_page_size == 4096);
   CHECK(make_default_group(0, GroupCategory::FastBinary).codec_level == 3);
   CHECK(make_default_group(0, GroupCategory::FastBinary, 1).codec_level == 1);
   const auto rand_buf = make_random_bytes(4096, 42);
@@ -766,17 +770,17 @@ static bool test_roundtrip_matrix() {
   TempDirGuard tmp("matrix");
   const auto src = tmp.dir / "tree";
   fs::create_directories(src / "empty");
-  const std::array sizes{0, 1, 63, 64, 65, 4095, 4096, 4097, 8191, 8192, 8193, 65537};
+  const std::array sizes{0, 1, 63, 64, 65, 4095, 4096, 4097, 8191, 8192, 8193, 65536, 65537};
   for (int n : sizes) {
     write_bytes_file(src / "a b" / std::to_string(n), make_random_bytes(n, n));
     write_text_file(src / "文本" / std::to_string(n), std::string(n, 'a'));
   }
   fs::copy_file(src / "a b/65537", src / "copy");
   const auto archive = tmp.dir / "test.nax";
-  for (int mode = 0; mode < 8; ++mode) {
+  for (int mode = 0; mode < 9; ++mode) {
     CreateOptions c;
     c.quiet = true;
-    c.page_size_override = 4096;
+    c.page_size_override = mode == 8 ? 0 : 4096;
     c.overwrite = mode > 0;
     c.level_override = std::array{-1, 0, 1, 9}[mode % 4];
     c.deduplicate = (mode & 1) == 0;
@@ -823,6 +827,7 @@ static bool test_damaged_archive_rollback() {
   const auto archive = tmp.dir / "data.nax";
   write_bytes_file(src / "a", make_random_bytes(12345, 7));
   write_text_file(src / "b", "small file");
+  write_text_file(src / "c", "small file");
   CreateOptions c;
   c.quiet = true;
   c.threads = 2;
@@ -868,7 +873,7 @@ static bool test_damaged_archive_rollback() {
   }
 
   // Keep valid checksums on the outer index to exercise file-level verification.
-  for (int mode = 0; mode < 6; ++mode) {
+  for (int mode = 0; mode < 7; ++mode) {
     auto idx = h->index;
     auto& split = idx.entries.at(1);
     CHECK(split.extents.size() >= 3);
@@ -878,6 +883,11 @@ static bool test_damaged_archive_rollback() {
     if (mode == 3) split.extents.front().page_id = UINT32_MAX;
     if (mode == 4) idx.pages.back().page_id = idx.pages.front().page_id;
     if (mode == 5) idx.pages.front().file_offset = UINT64_MAX;
+    if (mode == 6) {
+      // A duplicate slice must still match the second entry's own digest.
+      CHECK(idx.entries.at(2).extents.front().page_id == idx.entries.at(3).extents.front().page_id);
+      idx.entries.at(3).content_sha256[0] ^= std::byte{1};
+    }
     auto bytes = idx.serialize();
     bytes.insert(bytes.begin(), static_cast<std::byte>(CodecId::Store));
     auto footer = h->footer;

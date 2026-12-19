@@ -64,14 +64,19 @@ def measure(work, tool, nax, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("nax", type=Path)
+    parser.add_argument("--baseline", type=Path, help="also time an earlier nax binary")
     parser.add_argument("--quick", action="store_true", help="small correctness run, no warmup")
     parser.add_argument("--runs", type=int, default=5)
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
-    nax = args.nax.resolve(strict=True)
+    tools = {}
+    if args.baseline:
+        tools["baseline"] = args.baseline.resolve(strict=True)
+    tools["nax"] = args.nax.resolve(strict=True)
+    tools["tar+zstd"] = "tar"
     print(platform.system(), platform.mac_ver()[0] or platform.release(), platform.machine())
-    for tool in (nax, "tar"):
+    for tool in tools.values():
         print(subprocess.check_output([tool, "--version"], text=True).splitlines()[0])
     print("case tool input_B archive_B create_ms extract_ms one_file_ms")
     for case in ("text", "random", "duplicates"):
@@ -80,12 +85,15 @@ def main():
             generate(work / "data", case, args.quick)
             expected = hashes(work)
             total = sum((work / path).stat().st_size for path in expected)
-            results = {"nax": [], "tar+zstd": []}
+            results = {name: [] for name in tools}
             for i in (range(1) if args.quick else range(-1, args.runs)):
-                for tool in (list(results) if i % 2 == 0 else list(reversed(results))):
-                    sample = measure(work, tool, nax, expected)
+                names = list(tools)
+                start = i % len(names)
+                for name in names[start:] + names[:start]:
+                    tool = "tar" if name == "tar+zstd" else "nax"
+                    sample = measure(work, tool, tools[name], expected)
                     if i >= 0:
-                        results[tool].append(sample)
+                        results[name].append(sample)
             for tool, samples in results.items():
                 size, *ms = map(median, zip(*samples))
                 print(case, tool, total, int(size), *(f"{t:.2f}" for t in ms), flush=True)

@@ -34,10 +34,10 @@ export [[nodiscard]] constexpr std::string_view codec_name(CodecId id) noexcept 
 export [[nodiscard]] inline Result<std::pair<CodecId, std::vector<std::byte>>> compress_page_payload(
     CodecId requested,
     int level,
-    std::span<const std::byte> raw) {
+    std::vector<std::byte> raw) {
   if (requested == CodecId::Store || raw.empty()) {
     return std::pair<CodecId, std::vector<std::byte>>{
-        CodecId::Store, std::vector<std::byte>(raw.begin(), raw.end())};
+        CodecId::Store, std::move(raw)};
   }
   if (requested != CodecId::Zstd) {
     return fail(ErrorCode::CodecError, "Unsupported compression codec");
@@ -54,7 +54,7 @@ export [[nodiscard]] inline Result<std::pair<CodecId, std::vector<std::byte>>> c
 
   if (compressed_sz >= raw.size()) {
     return std::pair<CodecId, std::vector<std::byte>>{
-        CodecId::Store, std::vector<std::byte>(raw.begin(), raw.end())};
+        CodecId::Store, std::move(raw)};
   }
   out.resize(compressed_sz);
   return std::pair<CodecId, std::vector<std::byte>>{CodecId::Zstd, std::move(out)};
