@@ -61,9 +61,9 @@ readelf -WV "$prefix/bin/nax" > versions.txt
 glibc=$(grep -oE "GLIBC_[0-9.]+" versions.txt | sort -V | tail -1)
 echo "Highest glibc requirement: $glibc"
 test -n "$glibc"
-if [ "$kind" != riscv64 ]; then
-  test "$(printf "%s\n" "$glibc" GLIBC_2.34 | sort -V | tail -1)" = GLIBC_2.34
-fi
+ceiling=GLIBC_2.34
+if [ "$kind" = riscv64 ]; then ceiling=GLIBC_2.38; fi
+test "$(printf "%s\n" "$glibc" "$ceiling" | sort -V | tail -1)" = "$ceiling"
 cmp /source/LICENSE "$prefix/share/doc/nax/LICENSE"
 test -f "$prefix/share/man/man1/nax.1" || test -f "$prefix/share/man/man1/nax.1.gz"
 test -s "$prefix/share/bash-completion/completions/nax"
@@ -97,9 +97,14 @@ file "$binary"
 readelf -Wdl "$binary" > static.txt
 if grep -E 'NEEDED|INTERP' static.txt; then exit 1; fi
 $runner "./$binary" t input.nax
-$runner "./$binary" c -e input --password fixture -o encrypted
-$runner "$prefix/bin/nax" d encrypted.nax --password fixture -C decoded
+dd if=/dev/zero of=large bs=1048576 count=3
+echo marker >> large
+$runner "./$binary" c -e input large --password fixture -o encrypted
+$runner "./$binary" grep encrypted.nax example input --password fixture | grep -Fx 'input:1:example'
+$runner "./$binary" peek encrypted.nax large --tail --limit 7 --password fixture | grep -Fx marker
+$runner "$prefix/bin/nax" d encrypted.nax --password fixture --no-smart-dir -C decoded
 cmp input decoded/input
+cmp large decoded/large
 if [ "$kind" != riscv64 ]; then
   python3 /source/tests/compatibility.py "./$binary" "$prefix/bin/nax"
   python3 /source/tests/ranges.py "./$binary"

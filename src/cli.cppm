@@ -788,7 +788,7 @@ inline bool machine_output(int argc, char** argv) {
   return false;
 }
 
-export [[nodiscard]] inline int run_cli(int argc, char** argv) {
+export [[nodiscard]] int run_cli(int argc, char** argv) {
   const TerminalInfo out_term = detect_terminal(false);
   const Style out_style(out_term.color_enabled);
   const TerminalInfo err_term = detect_terminal(true);

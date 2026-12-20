@@ -122,7 +122,8 @@ Use `./packaging/linux.sh rpm` for the Fedora 43 CI check.
 
 DEBs and RPMs load OpenSSL, libarchive and zstd dynamically. Native packages
 link the GNU runtimes from conda-forge GCC 14.4 statically and check for
-a glibc symbol ceiling of 2.34. RISC-V uses Debian's cross toolchain.
+a glibc symbol ceiling of 2.34. RISC-V uses Debian's cross toolchain
+and checks for a glibc ceiling of 2.38.
 The separate single binaries have no ELF interpreter or shared library
 dependencies. HTTPS still needs CA certificates and name resolution can
 use system NSS services.

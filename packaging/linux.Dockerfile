@@ -10,7 +10,7 @@ RUN case "$(uname -m)" in aarch64) arch=aarch64 ;; x86_64) arch=64 ;; *) exit 1 
 
 FROM debian:trixie AS deb
 RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build clang clang-tools g++ libssl-dev libarchive-dev libzstd-dev dpkg-dev gzip bzip2 mandoc
-RUN apt-get update && apt-get install -y --no-install-recommends file python3
+RUN apt-get update && apt-get install -y --no-install-recommends file python3 openssl
 COPY --from=runtime /runtime /runtime
 
 FROM fedora:43 AS rpm
