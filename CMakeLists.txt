@@ -20,7 +20,7 @@ if(CMAKE_CXX_COMPILER)
   endif()
 endif()
 
-project(nax VERSION 0.1.0 LANGUAGES CXX)
+project(nax VERSION 0.2.0 LANGUAGES CXX)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   get_filename_component(_nax_cxx_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)

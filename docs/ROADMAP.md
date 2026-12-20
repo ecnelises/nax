@@ -1,6 +1,6 @@
 # NAX 项目进度与路线图 (Roadmap)
 
-下次 Linux 发布提供独立二进制，以及 amd64、arm64、riscv64 的 Debian 包。RPM 只做 CI 测试。
+Linux 发布提供 amd64、arm64、riscv64 的单文件可执行程序与 Debian 包。RPM 只做 CI 测试。
 
 ---
 
@@ -52,7 +52,7 @@
   - Ninja 风格单行动态进度条，自动识别 `isatty`、`NO_COLOR`、`TERM=dumb` 与 Windows VT 模式。
 
 - **安装、手册与打包**
-  - Linux 容器打包静态链接 libstdc++ 和 libgcc，检查安装后的 ELF 依赖及 glibc 2.34 符号基线。
+  - Linux 容器打包静态链接 libstdc++ 和 libgcc，检查 ELF 依赖。amd64 和 arm64 系统包检查 glibc 2.34 符号基线，riscv64 交叉构建后由 QEMU 运行。
   - 安装 nax(1)、三种 shell 补全及格式文档。CTest 验证安装后的命令行、JSON 与 ZIP 选择性解压，检测到 mandoc 时检查手册。
   - macOS 支持只依赖系统动态库的 portable 构建与 TGZ，Linux 支持 CPack DEB 与 RPM。在 macOS 上可用 Docker 构建 Linux 包，在容器中完成安装与还原测试。
 

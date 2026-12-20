@@ -57,12 +57,16 @@ jobs:
           python3 tests/compatibility.py extracted/bin/nax
 
   linux:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        package: [deb, rpm]
+        include:
+          - {runner: ubuntu-24.04, package: deb, arch: amd64}
+          - {runner: ubuntu-24.04-arm, package: deb, arch: arm64}
+          - {runner: ubuntu-24.04, package: riscv64, arch: riscv64}
+          - {runner: ubuntu-24.04, package: rpm, arch: amd64}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -71,6 +75,6 @@ jobs:
         run: ./packaging/linux.sh ${{ matrix.package }}
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: linux-x86_64-${{ matrix.package }}
-          path: build/packages/*.${{ matrix.package }}
+          name: linux-${{ matrix.arch }}-${{ matrix.package }}
+          path: build/packages/*
           if-no-files-found: error

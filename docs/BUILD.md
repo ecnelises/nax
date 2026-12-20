@@ -114,13 +114,18 @@ and [notarization workflow](https://developer.apple.com/documentation/security/c
 
 ### Linux packages
 
-Run `./packaging/linux.sh deb` or `./packaging/linux.sh rpm` with Docker on
-arm64 or x86_64. The script builds on Debian 13 or Fedora 43, tests the
-installed package and writes it to `build/packages/`.
+Run `./packaging/linux.sh deb` on arm64 or x86_64 with Docker for a
+Debian 13 package and a stripped, statically linked Linux executable.
+`./packaging/linux.sh riscv64` cross-compiles both on Debian 13 and runs
+the RISC-V binaries under QEMU. Find the results in `build/packages/`.
+Use `./packaging/linux.sh rpm` for the Fedora 43 CI check.
 
-Both link libstdc++ and libgcc statically using conda-forge GCC 14.4.
-CI rejects direct dependencies on these runtimes and glibc symbols newer
-than `GLIBC_2.34`. OpenSSL, libarchive and zstd remain dynamic.
+DEBs and RPMs load OpenSSL, libarchive and zstd dynamically. Native packages
+link the GNU runtimes from conda-forge GCC 14.4 statically and check for
+a glibc symbol ceiling of 2.34. RISC-V uses Debian's cross toolchain.
+The separate single binaries have no ELF interpreter or shared library
+dependencies. HTTPS still needs CA certificates and name resolution can
+use system NSS services.
 
 For native builds, see `packaging/linux.Dockerfile` for dependencies.
 Use `-DNAX_STATIC_GNU_RUNTIME=ON` to link local static runtimes (optional,

@@ -3,7 +3,8 @@
 A command-line archiver for macOS and Linux. NAX archives store a file
 index at the end, so reading one file only requires the index and the
 pages containing that file. Identical files and repeated whole pages can share data.
-Large split files use [NAX 1.1](docs/FORMAT.md) and require an updated reader.
+Version 0.2 reads NAX 1.0 and [1.1](docs/FORMAT.md). Creating or appending
+a file over 2 MiB that spans pages writes 1.1, which nax 0.1 cannot read.
 
 ```sh
 nax c README.md src docs -o project

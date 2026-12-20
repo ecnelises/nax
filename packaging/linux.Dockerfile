@@ -16,3 +16,9 @@ COPY --from=runtime /runtime /runtime
 FROM fedora:43 AS rpm
 RUN dnf install -y cmake ninja-build clang clang-tools-extra gcc-c++ openssl-devel libarchive-devel libzstd-devel rpm-build tar gzip bzip2
 COPY --from=runtime /runtime /runtime
+
+FROM debian:trixie AS riscv64
+RUN dpkg --add-architecture riscv64 && apt-get update && \
+    apt-get install -y --no-install-recommends cmake ninja-build clang clang-tools \
+      g++-riscv64-linux-gnu qemu-user dpkg-dev file \
+      libssl-dev:riscv64 libarchive-dev:riscv64 libzstd-dev:riscv64
