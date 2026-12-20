@@ -10,7 +10,7 @@ if(APPLE)
   endforeach()
 endif()
 
-find_package(OpenSSL 3.2 REQUIRED)
+find_package(OpenSSL 3.2 REQUIRED COMPONENTS SSL Crypto)
 find_package(LibArchive REQUIRED)
 
 find_package(zstd CONFIG QUIET)

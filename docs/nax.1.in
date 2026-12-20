@@ -1,4 +1,4 @@
-.TH NAX 1 "December 18, 2026" "nax @PROJECT_VERSION@" "User Commands"
+.TH NAX 1 "December 20, 2026" "nax @PROJECT_VERSION@" "User Commands"
 .SH NAME
 nax \- create, inspect, update and extract file archives
 .SH SYNOPSIS
@@ -26,8 +26,29 @@ nax \- create, inspect, update and extract file archives
 .B nax cat
 .I archive member
 .br
+.B nax probe
+.I file
+.RB [ \-\-json ]
+.br
+.B nax probe \-\-jsonl
+.I file ...
+.br
+.B nax peek
+.I archive
+.RI [ members... ]
+.RI [ options ]
+.br
+.B nax grep
+.I archive text
+.RI [ paths... ]
+.RI [ options ]
+.br
 .B nax diff
 .I archive directory
+.br
+.B nax help
+.RI [ command ]
+.RB [ \-\-json ]
 .br
 .B nax capabilities
 .RB [ \-\-json ]
@@ -38,11 +59,19 @@ nax \- create, inspect, update and extract file archives
 .B nax
 writes NAX archives with content deduplication, per-group compression
 and optional encryption.
+Large files split across pages can upgrade an archive to NAX 1.1.
+Older readers reject that format.
 It can also list and extract legacy formats supported by libarchive,
 including tar, zip and 7z.
 Use
 .B \-\-
-before file names beginning with a dash.
+before paths or search text beginning with a dash.
+.PP
+For probe, list, info, grep, peek, cat and selected extraction,
+a NAX archive may be an HTTP or HTTPS URL.
+Use a direct URL with fixed-length byte ranges and a strong ETag.
+Changes of ETag or object size during one command fail the read.
+Remote indexes and individual pages are limited to 64 MiB each.
 .SH COMMANDS
 .TP
 .B c, create, compress
@@ -56,6 +85,7 @@ An output ending in .nax may also precede the inputs.
 .TP
 .B d, x, extract, decompress
 Extract all entries or select files, directory prefixes or quoted glob patterns.
+Remote extraction requires at least one path or pattern.
 Use an empty destination because existing files may be replaced.
 By default, multiple top-level entries can be placed in a new subdirectory.
 .TP
@@ -94,11 +124,42 @@ Run verify separately to check the data.
 Stream a regular file or hard link by exact NAX member name to stdout.
 Discard partial output if the final digest check fails.
 .TP
+.B probe
+Identify a regular file from up to 4096 bytes.
+For NAX, only check the header, footer and index bounds.
+No password is needed.
+Use
+.B \-\-jsonl
+to process several files.
+.TP
+.B peek
+Preview exact NAX files or hard links as UTF-8 or hex.
+Omit names to preview up to eight project entry points.
+Offset and tail require one exact name.
+Use next_offset in the JSON result to resume at a UTF-8 boundary.
+.TP
+.B grep
+Search NAX files for a case-sensitive, single-line UTF-8 literal
+of 1 to 1024 bytes.
+Report one match per line.
+Skip files with a NUL in the initial sample.
+No matches is a successful search.
+JSON includes one-based line numbers and zero-based byte offsets for peek.
+Previews and remote searches allow 64 MiB of page reads.
+Remote searches and previews allow at most 128 data page requests.
+Use verify on a local archive to check the whole archive.
+.TP
 .B diff
 Compare a NAX index with a restore directory by relative path, file type,
-size, SHA-256 and link target.
+size, whole-file or per-page SHA-256 and link target.
 Added and removed paths describe the directory relative to the archive.
 A successful comparison exits zero even if differences are found.
+.TP
+.B help
+Show command help.
+With
+.BR \-\-json ,
+include the command's supported options and limits.
 .TP
 .B capabilities
 Describe supported commands and options in JSON.
@@ -117,13 +178,23 @@ Listing uses a JSON array on success.
 The cat command uses raw output only.
 .TP
 .B \-\-jsonl
-List one JSON object per line.
+List one JSON object per entry or probe one or more input files.
 .TP
 .BI "\-\-offset " N
-Skip the first N matches when listing.
+Skip the first N matches when listing or N bytes when previewing.
 .TP
 .BI "\-\-limit " N
-List at most N matches after the offset.
+List at most N entries, report N grep matches (default 50),
+or preview at most N bytes per file (default 4096, maximum 65536).
+.TP
+.BI "\-\-budget " N
+Cap grep or peek output in bytes, including JSON and newlines.
+Accepts 256 bytes to 16M, with optional binary K or M suffix.
+Defaults to 16K for searches and batch previews.
+Check truncated and stopped in batch JSON and eof in each preview.
+.TP
+.B \-\-tail
+Preview the end of a member instead of specifying an offset.
 .TP
 .B \-\-dry\-run
 Preview creation, append, extraction or removal without writing.
@@ -150,7 +221,7 @@ Print the program version.
 Suppress progress and summaries.
 .TP
 .BR \-j ", " "\-\-threads " \fIN\fR
-Set worker count (zero uses the hardware concurrency).
+Set the worker count (zero chooses automatically).
 .TP
 .BR \-C ", " "\-\-chdir " \fIdir\fR
 Set the input base for creation or append, or the extraction destination.
@@ -166,6 +237,7 @@ Allow creation to replace an existing regular file.
 .TP
 .BR \-l ", " "\-\-level " \fIN\fR
 Use Zstandard level 1 through 22 or zero for uncompressed storage.
+By default nax samples large text pages to choose between levels 1 and 9.
 .TP
 .BI "\-\-page\-size " size
 Set page size in bytes (minimum 4096).
@@ -218,6 +290,9 @@ Disable password prompts.
 .B NAX_PASSWORD
 Archive password for unattended use.
 .TP
+.B SSL_CERT_FILE
+CA bundle for HTTPS archives.
+.TP
 .B NO_COLOR
 Disable color output.
 .SH EXIT STATUS
@@ -239,6 +314,10 @@ Errors use the following codes:
 .SH EXAMPLES
 .nf
 nax c src docs \-o project
+nax probe project.nax \-\-json
+nax peek project.nax \-\-budget 4K
+nax grep project.nax 'TODO' src/ \-\-json
+nax peek project.nax src/main.cpp \-\-offset 0 \-\-limit 512
 nax t project.nax \-\-json
 nax cat project.nax src/main.cpp
 nax d project.nax \-\-dry\-run \-\-json
@@ -249,8 +328,9 @@ nax rm project.nax 'docs/*'
 nax compact project.nax
 .fi
 .SH CAVEATS
-Extraction installs files individually.
-An error can leave a partially updated destination.
+Queries check only the data they read.
+Run verify locally to check a whole NAX archive.
+Merging extracted files can leave a partially updated destination on error.
 .SH SEE ALSO
 .BR tar (1),
 .BR zstd (1)

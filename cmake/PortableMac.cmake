@@ -7,7 +7,7 @@ endif()
 
 set(deps "${CMAKE_CURRENT_BINARY_DIR}/deps-${CMAKE_OSX_DEPLOYMENT_TARGET}")
 set(archives)
-foreach(lib IN ITEMS archive crypto zstd lzma lz4)
+foreach(lib IN ITEMS archive ssl crypto zstd lzma lz4)
   list(APPEND archives "${deps}/lib/lib${lib}.a")
 endforeach()
 add_custom_command(OUTPUT ${archives}

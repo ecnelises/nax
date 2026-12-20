@@ -4,9 +4,16 @@ _nax() {
     commands=('c:Create archive' 'd:Extract files' 'l:List contents' 't:Verify archive'
               'a:Append files' 'rm:Remove entries' 'info:Inspect archive' 'compact:Reclaim space'
               'cat:Read one file' 'diff:Compare directory' 'capabilities:Describe commands'
+              'probe:Identify a file' 'peek:Preview project or files' 'grep:Find literal text'
               'passwd:Change password' 'completion:Generate shell completion')
     if (( CURRENT == 2 )); then
+        commands+=('help:Show command help')
         _describe command commands
+        return
+    fi
+    if [[ $words[2] == help ]]; then
+        if (( CURRENT == 3 )); then _describe command commands; fi
+        compadd -- --json
         return
     fi
     opts=(--help --help-all --password --password-stdin --no-input)
@@ -16,6 +23,7 @@ _nax() {
         -C|--chdir) _files -/; return ;;
         -o|--out|--output) case $words[2] in d|x|extract|decompress) _files -/ ;; *) _files ;; esac; return ;;
         -l|--level) compadd -- {0..22}; return ;;
+        --budget) compadd -- 4K 8K 16K 64K; return ;;
     esac
     [[ $words[2] == cat ]] || opts+=(--json)
     local kind=nax
@@ -27,7 +35,10 @@ _nax() {
         l|ls|list) opts+=(--tree --long --jsonl --offset --limit); kind=archive ;;
         rm|remove) opts+=(--dry-run --quiet) ;;
         diff) if (( CURRENT > 3 )); then _files -/; return; fi ;;
-        cat) ;;
+        cat|info) ;;
+        probe) opts=(--help --json --jsonl); kind=file ;;
+        peek) opts+=(--offset --limit --tail --budget) ;;
+        grep) opts+=(--limit --budget) ;;
         capabilities) opts=(--help --json) ;;
         t|test|verify) opts+=(--threads --quiet) ;;
         passwd|rekey) opts+=(--new-password --quiet) ;;

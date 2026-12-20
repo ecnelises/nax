@@ -30,11 +30,13 @@
 import nax.core;
 import nax.cpu;
 import nax.platform;
+import nax.source;
 import nax.crypto;
 import nax.codec;
 import nax.format;
 import nax.classifier;
 import nax.archive;
+import nax.query;
 import nax.legacy;
 import nax.cli;
 
@@ -142,6 +144,21 @@ static bool test_platform_fast_paths() {
     }
   }
   CHECK(!cpu::text_sample(nullptr, 0));
+  // Use the standard library as the reference for overlapping matches,
+  // unaligned starts, short tails and newline counts before the first hit.
+  for (std::string_view needle : {"", "a", "ab", "aba", "aaaa", "aabaaa", "中文", "012345678901234567890"}) {
+    for (std::size_t n = 0; n <= 96; ++n) {
+      std::string s(n + 1, 'a');
+      for (std::size_t i = 3; i < s.size(); i += 7) s[i] = '\n';
+      if (n % 2) s.insert(1 + n / 2, needle);
+      const auto data = std::string_view(s).substr(1);
+      const auto pos = data.find(needle);
+      const auto prefix = data.substr(0, pos);
+      std::size_t lines = 99;
+      CHECK(cpu::find_literal(data, needle, lines) == pos);
+      CHECK(lines == static_cast<std::size_t>(std::count(prefix.begin(), prefix.end(), '\n')));
+    }
+  }
   TempDirGuard tmp("platform");
   auto bytes = make_random_bytes(65539, 91);
   write_bytes_file(tmp.dir / "payload", bytes);
@@ -176,13 +193,22 @@ static bool test_platform_fast_paths() {
     CHECK(fast->uid == slow->uid && fast->gid == slow->gid && fast->posix_mode == slow->posix_mode);
     CHECK(fast->bsd_flags == slow->bsd_flags);
   }
+  const auto dest = tmp.dir / "existing";
+  write_text_file(dest, "keep");
+  CHECK(!clone_or_copy_file(tmp.dir / "payload", dest));
+  auto kept = read_entire_file(dest);
+  CHECK(kept && kept->size() == 4 && std::memcmp(kept->data(), "keep", 4) == 0);
+  fs::create_directory(tmp.dir / "staged");
+  write_text_file(tmp.dir / "staged/file", "data");
+  CHECK(publish_tree(tmp.dir / "staged", tmp.dir / "sub"));
+  CHECK(fs::is_empty(tmp.dir / "sub") && fs::exists(tmp.dir / "staged/file"));
   return true;
 }
 
 static bool test_classifier_and_entropy() {
   const auto text = make_default_group(0, GroupCategory::TextHigh);
   CHECK(text.codec_level == 9 && text.target_page_size == 512 * 1024);
-  CHECK(make_default_group(0, GroupCategory::StoreMedia).target_page_size == 4 * 1024 * 1024);
+  CHECK(make_default_group(0, GroupCategory::StoreMedia).target_page_size == 2 * 1024 * 1024);
   CHECK(make_default_group(0, GroupCategory::TextHigh, 1, 4096).target_page_size == 4096);
   CHECK(make_default_group(0, GroupCategory::FastBinary).codec_level == 3);
   CHECK(make_default_group(0, GroupCategory::FastBinary, 1).codec_level == 1);
@@ -209,6 +235,64 @@ static bool test_classifier_and_entropy() {
   low_ent_bin[10] = std::byte{1};
   low_ent_bin[500] = std::byte{2};
   CHECK(classify_file("blob.raw", low_ent_bin) == GroupCategory::DefaultData);
+  CHECK(classify_file("misnamed.zip", src_span) == GroupCategory::TextHigh);
+  CHECK(classify_sample("misnamed.zip", elf_head).format == "elf");
+  CHECK(classify_sample("misnamed.txt", low_ent_bin).group == GroupCategory::DefaultData);
+  CHECK(classify_sample("empty", {}).format == "empty");
+  CHECK(classify_sample("raw", std::vector<std::byte>(512, std::byte{0xff})).format == "binary");
+  auto block = make_random_bytes(27001, 404);
+  auto stream = block;
+  for (int i = 0; i < 15; ++i) stream.insert(stream.end(), block.begin(), block.end());
+  CHECK(classify_file("payload", std::span(stream).first(4096)) == GroupCategory::StoreMedia);
+  CHECK(try_store_compression(stream));
+  CHECK(!try_store_compression(make_random_bytes(stream.size(), 1)));
+  return true;
+}
+
+static bool test_file_probe() {
+  TempDirGuard tmp("probe");
+  const auto data = tmp.dir / "payload";
+  CHECK(!probe_file(tmp.dir));
+  write_text_file(data, "");
+  auto probe = probe_file(data);
+  CHECK(probe && !probe->bytes_read && probe->classification.format == "empty");
+  write_text_file(data, "PK\005\006");
+  probe = probe_file(data);
+  CHECK(probe && !probe->native && probe->classification.format == "zip");
+  write_text_file(data, std::string("SQLite format 3\0", 16));
+  probe = probe_file(data);
+  CHECK(probe && !probe->native && probe->classification.format == "sqlite");
+  write_text_file(data, std::string(257, '\0') + "ustar" + std::string(5000, '\0'));
+  probe = probe_file(data);
+  CHECK(probe && probe->bytes_read == 4096 && probe->classification.format == "tar");
+  write_bytes_file(data, HEADER_MAGIC);
+  CHECK(is_nax_archive_file(data));
+  probe = probe_file(data);
+  CHECK(!probe && probe.error().code == ErrorCode::FormatError);
+
+  auto block = make_random_bytes(27001, 405);
+  std::vector<std::byte> stream;
+  for (int i = 0; i < 20; ++i) stream.insert(stream.end(), block.begin(), block.end());
+  write_bytes_file(data, stream);
+  const auto archive = tmp.dir / "no-extension";
+  CreateOptions c;
+  c.quiet = true;
+  CHECK(create_archive(archive, std::array{data}, c));
+  probe = probe_file(archive);
+  CHECK(probe && probe->native && !probe->native->encrypted && probe->bytes_read == 224);
+  CHECK(probe->classification.format == "nax" && probe->size < stream.size() / 4);
+  auto bytes = read_entire_file(archive);
+  CHECK(bytes);
+  auto footer = FileFooter::deserialize(std::span(*bytes).last(FILE_FOOTER_SIZE));
+  CHECK(footer && probe->native->index_bytes == footer->index_stored_size);
+  (*bytes)[footer->index_offset] ^= std::byte{1};
+  write_bytes_file(archive, *bytes);
+  CHECK(probe_file(archive) && !verify_archive(archive, {}, 1, true));
+  ++footer->index_offset;
+  auto bad = footer->serialize();
+  std::copy(bad.begin(), bad.end(), bytes->end() - FILE_FOOTER_SIZE);
+  write_bytes_file(archive, *bytes);
+  CHECK(!probe_file(archive));
   return true;
 }
 
@@ -238,6 +322,8 @@ static bool test_multigroup_solid_and_multipage_roundtrip() {
   for (std::size_t i = 0; i < big.size(); ++i) {
     big[i] = static_cast<std::byte>((i / 64 + (i % 13)) & 0xFF);
   }
+  // Each logical page must also be a distinct physical page for this stress test.
+  for (std::size_t i = 0; i < 160; ++i) big[i * 128 * 1024] = static_cast<std::byte>(i);
   write_bytes_file(src / "big_20m.dat", big);
 
   const fs::path nax_file = tmp.dir / "bundle.nax";
@@ -267,6 +353,11 @@ static bool test_multigroup_solid_and_multipage_roundtrip() {
 
   auto got_big = read_entire_file(root / "big_20m.dat");
   CHECK(got_big.has_value() && *got_big == big);
+  {
+    std::ostringstream output;
+    CHECK(stream_member(nax_file, "src/big_20m.dat", {}, output));
+    CHECK(output.view().size() == big.size() && std::memcmp(output.view().data(), big.data(), big.size()) == 0);
+  }
 
   auto got_media = read_entire_file(root / "clip.bin");
   CHECK(got_media.has_value() && *got_media == media);
@@ -290,6 +381,208 @@ static bool test_multigroup_solid_and_multipage_roundtrip() {
   rw->close();
   CHECK(!verify_archive(nax_file, std::nullopt, 1, true));
   CHECK(!verify_archive(nax_file, std::nullopt, 4, true));
+  std::ostringstream partial;
+  CHECK(!stream_member(nax_file, "src/big_20m.dat", {}, partial));
+  CHECK(partial.view().size() < big.size());
+  return true;
+}
+
+static bool rewrite_index(const fs::path& path, std::span<const std::byte> original,
+                          const FileHeader& header, FileFooter footer, const ArchiveIndex& index) {
+  auto bytes = index.serialize();
+  bytes.insert(bytes.begin(), static_cast<std::byte>(CodecId::Store));
+  footer.index_stored_size = bytes.size();
+  footer.index_raw_size = bytes.size() - 1;
+  std::copy_n(sha256(bytes).begin(), 16, footer.index_checksum16.begin());
+  write_bytes_file(path, original.first(footer.index_offset));
+  auto f = RandomAccessFile::open(path, FileOpenMode::ReadWriteExisting);
+  CHECK(f && f->write_at(0, header.serialize()) && f->write_at(footer.index_offset, bytes));
+  CHECK(f->write_at(footer.index_offset + bytes.size(), footer.serialize()));
+  return true;
+}
+
+static bool test_ordered_pages() {
+  TempDirGuard tmp("ordered_pages");
+  const auto archive = tmp.dir / "image.nax";
+  constexpr std::size_t page = 1024 * 1024;
+  auto block = make_random_bytes(page, 313);
+  auto bytes = block;
+  bytes.resize(2 * page);  // Incompressible header, followed by a hole.
+  bytes.insert(bytes.end(), block.begin(), block.end());
+  bytes.resize(3 * page + 37, std::byte{42});
+  write_bytes_file(tmp.dir / "data/image", bytes);
+  CreateOptions c;
+  c.page_size_override = page;
+  c.threads = 3;
+  c.quiet = true;
+  auto created = create_archive(archive, std::array{tmp.dir / "data"}, c);
+  CHECK(created && created->version_minor == 1 && created->dedup_saved_bytes == page);
+  auto h = open_nax_archive_v1(archive, std::nullopt, true);
+  CHECK(h && h->index.pages.size() == 3);
+  const auto& entry = h->index.entries.back();
+  CHECK(entry.page_digest && entry.extents.size() == 4);
+  CHECK(entry.extents[0].page_id == entry.extents[2].page_id);
+  CHECK(h->index.pages[0].codec == CodecId::Store && h->index.pages[1].codec == CodecId::Zstd);
+  // Derive the expected ordered digest from the original bytes, independently
+  // of the index, including the repeated page and the partial final page.
+  BinaryWriter manifest;
+  manifest.write_string_raw("NAX1-PAGES");
+  manifest.write_u64(bytes.size());
+  for (std::size_t i = 0; i < bytes.size(); i += page) {
+    auto part = std::span(bytes).subspan(i, std::min(page, bytes.size() - i));
+    manifest.write_u64(part.size());
+    manifest.write_bytes(sha256(part));
+  }
+  CHECK(sha256(manifest.data()) == entry.content_sha256);
+  h->file.close();
+  std::ostringstream output;
+  CHECK(stream_member(archive, entry.path, {}, output));
+  CHECK(output.view().size() == bytes.size() && !std::memcmp(output.view().data(), bytes.data(), bytes.size()));
+  auto slice = preview_member(archive, entry.path, {}, page - 3, 11);
+  CHECK(slice && slice->pages_read == 2 && slice->decoded_bytes == 2 * page);
+  CHECK(slice->bytes.size() == 11 && !std::memcmp(slice->bytes.data(), bytes.data() + page - 3, 11));
+  auto end = preview_member(archive, entry.path, {}, bytes.size(), 16);
+  CHECK(end && end->bytes.empty() && end->pages_read == 0);
+  CHECK(!preview_member(archive, entry.path, {}, bytes.size() + 1, 1));
+  CHECK(!preview_member(archive, entry.path, {}, 0, MAX_PREVIEW_BYTES + 1));
+  ExtractOptions x;
+  x.quiet = true;
+  x.dest_dir = tmp.dir / "out";
+  x.no_clobber = true;
+  CHECK(extract_archive(archive, x));
+  auto diff = diff_archive(archive, x.dest_dir, {});
+  CHECK(diff && diff->items.empty());
+  auto restored = read_entire_file(x.dest_dir / entry.path);
+  CHECK(restored && *restored == bytes);
+  (*restored)[page + 1] = std::byte{1};
+  write_bytes_file(x.dest_dir / entry.path, *restored);
+  diff = diff_archive(archive, x.dest_dir, {});
+  CHECK(diff && diff->items.size() == 1 && diff->items.front().action == "modified");
+
+  c.threads = 1;
+  c.deduplicate = false;
+  c.level_override = 0;
+  const auto flat = tmp.dir / "stored.nax";
+  CHECK(create_archive(flat, std::array{tmp.dir / "data"}, c));
+  auto stored = open_nax_archive_v1(flat, std::nullopt, true);
+  CHECK(stored && stored->index.pages.size() == 4);
+  for (const auto& p : stored->index.pages) CHECK(p.codec == CodecId::Store);
+  stored->file.close();
+  x.no_clobber = false;
+  CHECK(extract_archive(flat, x));
+  restored = read_entire_file(x.dest_dir / entry.path);
+  CHECK(restored && *restored == bytes);
+
+  auto original = read_entire_file(archive);
+  CHECK(original);
+  for (int mode = 0; mode < 5; ++mode) {
+    auto idx = h->index;
+    auto& e = idx.entries.back();
+    auto header = h->header;
+    if (mode == 0) std::swap(e.extents[0], e.extents[1]);
+    if (mode == 1) e.content_sha256[0] ^= std::byte{1};
+    if (mode == 2) e.extents[2].page_id = e.extents[1].page_id;
+    if (mode == 3) header.version_minor = 0;
+    if (mode == 4) {
+      --e.extents[0].length;
+      --e.raw_size;
+    }
+    CHECK(rewrite_index(archive, *original, header, h->footer, idx));
+    CHECK(!verify_archive(archive, std::nullopt, 3, true));
+    CHECK(!extract_archive(archive, x));
+    auto unchanged = read_entire_file(x.dest_dir / entry.path);
+    CHECK(unchanged && *unchanged == bytes);
+  }
+  // A failed restore into an absent tree must leave no partial tree behind.
+  (*original)[h->index.pages[0].file_offset + 7] ^= std::byte{1};
+  write_bytes_file(archive, *original);
+  CHECK(!preview_member(archive, entry.path, {}, 0, 5));
+  CHECK(!preview_member(archive, entry.path, {}, 2 * page, 5));
+  auto tail = preview_member(archive, entry.path, {}, 0, 12, true);
+  CHECK(tail && tail->pages_read == 1 && tail->offset == bytes.size() - 12);
+  CHECK(tail->bytes == std::vector<std::byte>(12, std::byte{42}));
+  CHECK(!verify_archive(archive, {}, 2, true));
+  x.dest_dir = tmp.dir / "failed";
+  CHECK(!extract_archive(archive, x));
+  CHECK(!fs::exists(x.dest_dir / "data"));
+  return true;
+}
+
+static bool test_page_updates() {
+  TempDirGuard tmp("page_updates");
+  const auto archive = tmp.dir / "versions.nax";
+  auto bytes = make_random_bytes(3 * 1024 * 1024 + 1, 67);
+  write_text_file(tmp.dir / "old", "first");
+  write_bytes_file(tmp.dir / "one", bytes);
+  CreateOptions c;
+  c.quiet = true;
+  c.page_size_override = 1024 * 1024;
+  c.encrypt = true;
+  c.password = "pages";
+  auto created = create_archive(archive, std::array{tmp.dir / "old"}, c);
+  CHECK(created && created->version_minor == 0);
+  auto first = append_archive(archive, std::array{tmp.dir / "one"}, c);
+  CHECK(first && first->version_minor == 1);
+  auto probe = probe_file(archive);
+  CHECK(probe && probe->native && probe->native->minor == 1 && probe->native->encrypted_index);
+  ListOptions list;
+  list.password = c.password;
+  auto sample = preview_member(archive, "one", list, 99, 321);
+  CHECK(sample && sample->bytes.size() == 321 && !std::memcmp(sample->bytes.data(), bytes.data() + 99, 321));
+  bytes[5] ^= std::byte{1};
+  write_bytes_file(tmp.dir / "two", bytes);
+  auto second = append_archive(archive, std::array{tmp.dir / "two"}, c);
+  CHECK(second && second->total_page_raw_bytes == first->total_page_raw_bytes + c.page_size_override);
+  CHECK(remove_entries(archive, std::array{std::string("old"), std::string("one")}, c.password));
+  CHECK(compact_archive(archive, c.password, true, false));
+  write_bytes_file(tmp.dir / "copy", bytes);
+  auto third = append_archive(archive, std::array{tmp.dir / "copy"}, c);
+  CHECK(third && third->total_page_raw_bytes == bytes.size());
+  CHECK(verify_archive(archive, c.password, 1, true));
+  ExtractOptions x;
+  x.password = c.password;
+  x.dest_dir = tmp.dir / "out";
+  x.smart_dir = false;
+  x.quiet = true;
+  CHECK(extract_archive(archive, x));
+  for (auto name : {"two", "copy"}) {
+    auto file = read_entire_file(x.dest_dir / name);
+    CHECK(file && *file == bytes);
+  }
+  return true;
+}
+
+static bool test_buffered_batches() {
+  TempDirGuard tmp("batches");
+  const auto src = tmp.dir / "src";
+  for (unsigned i = 0; i < 160; ++i) {
+    write_text_file(src / std::format("{:03}", i), std::string(i * 5, static_cast<char>('a' + i % 23)));
+  }
+  write_bytes_file(src / "042.big", make_random_bytes(3 * 1024 * 1024, 906));
+  write_text_file(src / "050.log", std::string(900000, 'a'));
+  write_text_file(src / "100.zeros", std::string(16384, '\0'));
+  fs::create_directory(src / "200.empty");
+  const auto archive = tmp.dir / "batch.nax";
+  for (int level : {-1, 0, 9}) {
+    CreateOptions c;
+    c.quiet = true;
+    c.threads = 4;
+    c.overwrite = true;
+    c.level_override = level;
+    CHECK(create_archive(archive, std::array{src}, c));
+    ExtractOptions x;
+    x.quiet = true;
+    x.threads = 3;
+    x.dest_dir = tmp.dir / std::to_string(level);
+    CHECK(extract_archive(archive, x));
+    CHECK(fs::is_empty(x.dest_dir / "src/200.empty"));
+    for (const auto& f : fs::directory_iterator(src)) {
+      if (f.is_directory()) continue;
+      auto got = read_entire_file(x.dest_dir / "src" / f.path().filename());
+      auto original = read_entire_file(f.path());
+      CHECK(original && got && *got == *original);
+    }
+  }
   return true;
 }
 
@@ -591,6 +884,9 @@ static bool test_v1_extensions() {
   CHECK(!compact && compact.error().code == ErrorCode::Unsupported);
   auto after = read_entire_file(archive);
   CHECK(after && *after == *original);
+  // A page digest cannot represent an empty entry.
+  raw[raw.size() - 6] = static_cast<std::byte>(TlvTag::PageDigest);
+  CHECK(!ArchiveIndex::deserialize(raw));
   return true;
 }
 
@@ -977,17 +1273,7 @@ static bool test_damaged_archive_rollback() {
       CHECK(idx.entries.at(2).extents.front().page_id == idx.entries.at(3).extents.front().page_id);
       idx.entries.at(3).content_sha256[0] ^= std::byte{1};
     }
-    auto bytes = idx.serialize();
-    bytes.insert(bytes.begin(), static_cast<std::byte>(CodecId::Store));
-    auto footer = h->footer;
-    footer.index_stored_size = bytes.size();
-    footer.index_raw_size = bytes.size() - 1;
-    std::copy_n(sha256(bytes).begin(), 16, footer.index_checksum16.begin());
-    write_bytes_file(archive, std::span(*original).first(footer.index_offset));
-    auto f = RandomAccessFile::open(archive, FileOpenMode::ReadWriteExisting);
-    CHECK(f && f->write_at(footer.index_offset, bytes));
-    CHECK(f->write_at(footer.index_offset + bytes.size(), footer.serialize()));
-    f->close();
+    CHECK(rewrite_index(archive, *original, h->header, h->footer, idx));
     CHECK(rejected());
   }
   auto invalid = ArchiveIndex{}.serialize();
@@ -1095,6 +1381,8 @@ static bool test_hardlink_updates() {
     }
   }
   CHECK(x.filters.size() == 2);
+  auto link_preview = preview_member(archive, x.filters[0], {}, 3, 80);
+  CHECK(link_preview && link_preview->bytes.size() == 80 && !std::memcmp(link_preview->bytes.data(), data.data() + 3, 80));
   const auto excluded = x.dest_dir / primary;
   write_text_file(excluded, "existing");
   CHECK(extract_archive(archive, x));
@@ -1141,6 +1429,75 @@ static bool test_hardlink_updates() {
   return true;
 }
 
+static bool test_member_queries() {
+  TempDirGuard tmp("query");
+  const auto root = tmp.dir / "src";
+  write_text_file(root / "README.md", "welcome\n");
+  write_text_file(root / "main.cpp", "int main() {}\n");
+  write_text_file(root / ".hidden/README", "ignore");
+  write_text_file(root / ".env", "ignore");
+  write_text_file(root / "data", std::string_view("foo\0needle", 10));
+  const auto log = std::string(4096, 'a') + std::string(4094, 'x') +
+                   "needle needle\r\n好needle\n" + std::string(20000, 'x') + "needle";
+  write_text_file(root / "test.log", log);
+#if !defined(_WIN32)
+  fs::create_hard_link(root / "test.log", root / "test-copy.log");
+#endif
+  CreateOptions opts;
+  opts.quiet = true;
+  opts.page_size_override = 4096;
+  const auto archive = tmp.dir / "query.nax";
+  CHECK(create_archive(archive, std::array{root}, opts));
+  auto handle = open_nax_archive_v1(archive, {}, true);
+  CHECK(handle);
+  const auto files = project_files(handle->index);
+  CHECK(files.size() == 2 && files[0] == "src/README.md" && files[1] == "src/main.cpp");
+  MemberReader reader(*handle);
+  CHECK(reader.preview(files[0], 0, 40) && reader.preview(files[1], 0, 40));
+  CHECK(reader.pages_read() == 1);
+  std::vector<std::uint64_t> offsets, lines;
+  auto collect = [&](const SearchHit& hit) {
+    offsets.push_back(hit.offset);
+    lines.push_back(hit.line);
+    return hit.text.contains("needle") && hit.text.size() <= 198;
+  };
+  const std::array<std::string, 1> filter{"src/test.*"};
+  auto hits = search_members(reader, "needle", filter, 10, collect);
+  CHECK(hits && hits->count == 3 && hits->stopped.empty());
+  CHECK((offsets == std::vector<std::uint64_t>{8190, log.find("needle\n"), log.size() - 6}));
+  CHECK((lines == std::vector<std::uint64_t>{1, 2, 3}));
+  auto binary = search_members(reader, "needle", std::array<std::string, 1>{"src/data"}, 10, collect);
+  CHECK(binary && binary->count == 0 && binary->binary_skipped == 1);
+#if !defined(_WIN32)
+  auto linked = search_members(reader, "needle", std::array<std::string, 1>{"src/test-copy.log"}, 10, collect);
+  CHECK(linked && linked->count == 3);
+#endif
+  CHECK(!search_members(reader, "", {}, 1, collect));
+  CHECK(!search_members(reader, "a\nb", {}, 1, collect));
+  CHECK(!search_members(reader, std::string(1025, 'x'), {}, 1, collect));
+  CHECK(source_label("https://example.test/artifact?ticket=secret") == "https://example.test/artifact");
+  CHECK(!probe_file("https://example.test/a\r\nb"));
+
+  // A limited search must not fetch a later damaged page. A full scan must fail.
+  auto start = std::ranges::find_if(handle->index.entries, [](const auto& e) { return e.extents.size() > 3; });
+  CHECK(start != handle->index.entries.end());
+  const auto id = start->extents.back().page_id;
+  auto page = std::ranges::find_if(handle->index.pages, [&](const auto& p) { return p.page_id == id; });
+  CHECK(page != handle->index.pages.end());
+  handle->file.close();
+  auto bytes = read_entire_file(archive);
+  CHECK(bytes);
+  (*bytes)[page->file_offset] ^= std::byte{1};
+  write_bytes_file(archive, *bytes);
+  auto changed = open_nax_archive_v1(archive, {}, true);
+  CHECK(changed);
+  MemberReader limited(*changed);
+  hits = search_members(limited, "needle", filter, 1, collect);
+  CHECK(hits && hits->stopped == "limit" && hits->count == 1 && limited.pages_read() == 3);
+  CHECK(!search_members(limited, "needle", filter, 10, collect));
+  return true;
+}
+
 static bool test_cli() {
   TempDirGuard tmp("cli");
   struct RestoreDirectory {
@@ -1163,15 +1520,32 @@ static bool test_cli() {
     return rc;
   };
   CHECK(run({"nax", "--help"}) == 0 && !output.contains("--no-smart-group"));
+  CHECK(output.contains("nax peek") && output.contains("nax grep") && output.contains("nax help"));
   CHECK(run({"nax", "create", "--help"}) == 0 && output.contains("--force") && !output.contains("--tree"));
-  CHECK(run({"nax", "c", "--help-all"}) == 0 && output.contains("--no-smart-group"));
+  CHECK(run({"nax", "c", "--help-all"}) == 0 && output.contains("--no-smart-group") && output.contains("NAX 1.1"));
   CHECK(run({"nax", "d", "--help"}) == 0 && output.contains("src/main.cpp") && !output.contains("--encrypt"));
-  for (auto shell : {"bash", "zsh", "fish"})
+  CHECK(output.contains("Remote extraction requires paths"));
+  for (auto cmd : {"probe", "l", "d", "info", "cat", "peek", "grep"})
+    CHECK(run({"nax", "help", cmd}) == 0 && output.contains("strong ETag"));
+  CHECK(run({"nax", "help", "extract", "--json"}) == 0 && output.contains("\"remote_requires_paths\":true"));
+  CHECK(run({"nax", "peek", "--help"}) == 0 && output.contains("16K for batches") && output.contains("next_offset"));
+  CHECK(run({"nax", "grep", "--help-all"}) == 0 && output.contains("128 data page reads") && output.contains("--budget"));
+  CHECK(run({"nax", "help", "peek", "--json"}) == 0 && output.contains("\"default_limit\":4096") &&
+        output.contains("\"min_budget\":256") && output.contains("\"max_budget\":16777216"));
+  CHECK(run({"nax", "completion", "--help-all"}) == 0 && output.contains("bash|zsh|fish"));
+  for (auto shell : {"bash", "zsh", "fish"}) {
     CHECK(run({"nax", "completion", shell}) == 0 && output.contains("nax"));
+    CHECK(output.contains("grep") && output.contains("peek") && output.contains("budget") && output.contains("16K"));
+  }
   CHECK(run({"nax", "completion", "unknown"}) != 0);
   write_text_file("src/main.cpp", "code");
   write_text_file("src/other.txt", "other");
   write_text_file("a.txt", "hello");
+  write_text_file("big.log", std::string(3 * 1024 * 1024, 'a'));
+  CHECK(run({"nax", "c", "big.log"}) == 0);
+  CHECK(run({"nax", "l", "big.log.nax", "--json"}) == 0);
+  CHECK(output.contains("\"sha256\":\"\"") && output.contains("\"page_sha256\":\"") &&
+        !output.contains("\"page_sha256\":\"\""));
   for (auto flag : {"--level", "--threads", "--strip-components", "--page-size"}) {
     for (auto value : {"", "-1", "1x", "18446744073709551616"}) {
       CHECK(run({"nax", "c", "a.txt", flag, value}) == 8 && error.contains(flag));
@@ -1184,6 +1558,49 @@ static bool test_cli() {
   CHECK(run({"nax", "c", "a.txt", "-l", "22", "--page-size", "16k", "-j", "1", "-o", "limits"}) == 0);
   CHECK(run({"nax", "t", "limits.nax"}) == 0);
   CHECK(run({"nax", "capabilities", "--json"}) == 0 && output.contains("\"schema\":1"));
+  CHECK(output.contains("\"command\":\"peek\"") && output.contains("\"command\":\"probe\""));
+  CHECK(run({"nax", "probe", "big.log.nax", "--json"}) == 0 && output.contains("\"bytes_read\":224"));
+  CHECK(run({"nax", "probe", "--password-stdin", "big.log.nax", "--json"}) == 8);
+  write_bytes_file("broken", HEADER_MAGIC);
+  CHECK(run({"nax", "probe", "--jsonl", "a.txt", "broken", "big.log.nax"}) == 2);
+  CHECK(std::count(output.begin(), output.end(), '\n') == 2 && error.contains("\"path\":\"broken\""));
+  CHECK(run({"nax", "l", "broken", "--json"}) == 2 && error.contains("FormatError"));
+  CHECK(run({"nax", "d", "broken", "--json", "-C", "bad-out"}) == 2 && !fs::exists("bad-out"));
+  write_text_file("中文", "零一二");
+  write_text_file("control", "abc\033[1m");
+  write_text_file("invalid", "ab\x80" "cd");
+  write_text_file("empty-preview", "");
+  CHECK(run({"nax", "c", "中文", "control", "invalid", "empty-preview", "-o", "samples"}) == 0);
+  CHECK(run({"nax", "peek", "samples.nax", "中文", "--limit", "5", "--json"}) == 0);
+  CHECK(output.contains("\"data\":\"零\"") && output.contains("\"next_offset\":3") && output.contains("\"eof\":false"));
+  CHECK(run({"nax", "peek", "samples.nax", "中文", "--offset", "3", "--limit", "3", "--json"}) == 0);
+  CHECK(output.contains("\"data\":\"一\""));
+  CHECK(run({"nax", "peek", "samples.nax", "中文", "--tail", "--limit", "5", "--json"}) == 0);
+  CHECK(output.contains("\"data\":\"二\"") && output.contains("\"offset\":6") && output.contains("\"eof\":true"));
+  CHECK(run({"nax", "peek", "samples.nax", "empty-preview", "--json"}) == 0 && output.contains("\"data\":\"\""));
+  CHECK(run({"nax", "peek", "samples.nax", "control", "--json"}) == 0 && output.contains("\"encoding\":\"hex\""));
+  CHECK(run({"nax", "peek", "samples.nax", "invalid", "--tail", "--limit", "3", "--json"}) == 0);
+  CHECK(output.contains("\"data\":\"806364\""));
+  CHECK(run({"nax", "peek", "samples.nax", "中文", "--tail", "--offset", "0", "--json"}) == 8);
+  CHECK(run({"nax", "peek", "samples.nax", "中文", "--limit", "0", "--json"}) == 8);
+  CHECK(run({"nax", "peek", "samples.nax", "中文", "--limit", "65537", "--json"}) == 8);
+  CHECK(run({"nax", "peek", "samples.nax", "*", "--json"}) == 10 && output.empty());
+  CHECK(run({"nax", "help", "grep", "--json"}) == 0 && output.contains("\"remote_nax\":true"));
+  CHECK(run({"nax", "grep", "samples.nax", "一", "--json"}) == 0);
+  CHECK(output.contains("\"line\":1,\"offset\":3") && output.contains("\"truncated\":false"));
+  CHECK(run({"nax", "grep", "samples.nax", "一", "中文", "--limit", "1"}) == 0 && output.starts_with("中文:1:零一二\n"));
+  CHECK(run({"nax", "grep", "samples.nax", "none", "--json"}) == 0 && output.contains("\"matches\":[]"));
+  CHECK(run({"nax", "grep", "samples.nax", "一", "--offset", "0", "--json"}) == 8 && output.empty());
+  CHECK(run({"nax", "grep", "samples.nax", "一", "--limit", "0", "--json"}) == 8 && output.empty());
+  CHECK(run({"nax", "peek", "samples.nax", "--json"}) == 0 && output.contains("\"items\":[]"));
+  CHECK(run({"nax", "peek", "samples.nax", "中文", "empty-preview", "--budget", "1K", "--json"}) == 0);
+  CHECK(output.size() <= 1024 && output.find("中文") < output.find("empty-preview"));
+  CHECK(run({"nax", "peek", "samples.nax", "中文", "missing", "--json"}) == 10 && output.empty());
+  CHECK(run({"nax", "peek", "samples.nax", "中文", "control", "--tail"}) == 8);
+  for (auto value : {"", "-1", "0", "100", "K", "17M", "4G"})
+    CHECK(run({"nax", "peek", "samples.nax", "--budget", value, "--json"}) == 8 && output.empty());
+  CHECK(run({"nax", "peek", "big.log.nax", "big.log", "--budget", "512", "--json"}) == 0);
+  CHECK(output.size() <= 512 && output.ends_with("}\n") && output.contains("\"eof\":false"));
   CHECK(run({"nax", "help", "extract", "--json"}) == 0 && output.contains("--no-clobber"));
   CHECK(run({"nax", "c", "--bad", "--json"}) == 8 && output.empty() && error.contains("InvalidArgument"));
   CHECK(run({"nax", "c", "src", "--dry-run", "--json"}) == 0 && !fs::exists("src.nax"));
@@ -1250,11 +1667,14 @@ int main() {
     const char* name;
     bool (*fn)();
   };
-  const std::array<TestCase, 22> cases{{
+  const TestCase cases[]{
       {"platform_fast_paths", test_platform_fast_paths},
       {"runtime_unwind", test_runtime_unwind},
       {"v1_extensions", test_v1_extensions},
       {"append_settings", test_append_settings},
+      {"ordered_pages", test_ordered_pages},
+      {"page_updates", test_page_updates},
+      {"buffered_batches", test_buffered_batches},
       {"multipage_dedup_candidates", test_multipage_dedup_candidates},
       {"cli", test_cli},
       {"roundtrip_matrix", test_roundtrip_matrix},
@@ -1263,6 +1683,8 @@ int main() {
       {"input_conflicts", test_input_conflicts},
       {"hardlink_updates", test_hardlink_updates},
       {"classifier_and_entropy", test_classifier_and_entropy},
+      {"file_probe", test_file_probe},
+      {"member_queries", test_member_queries},
       {"multigroup_solid_and_multipage_roundtrip", test_multigroup_solid_and_multipage_roundtrip},
       {"dedup_and_cow_extraction", test_dedup_and_cow_extraction},
       {"permissions_symlinks_hardlinks_xattr", test_permissions_symlinks_hardlinks_xattr},
@@ -1273,7 +1695,7 @@ int main() {
       {"transactional_append_rm_compact", test_transactional_append_rm_compact<false>},
       {"encrypted_append_rm_compact", test_transactional_append_rm_compact<true>},
       {"legacy_tar_gz_and_bz2_extraction", test_legacy_tar_gz_and_bz2_extraction},
-  }};
+  };
 
   int failed = 0;
   for (const auto& tc : cases) {

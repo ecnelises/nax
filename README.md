@@ -2,19 +2,33 @@
 
 A command-line archiver for macOS and Linux. NAX archives store a file
 index at the end, so reading one file only requires the index and the
-pages containing that file. Identical files share data within an archive.
+pages containing that file. Identical files and repeated whole pages can share data.
+Large split files use [NAX 1.1](docs/FORMAT.md) and require an updated reader.
 
 ```sh
-nax c src docs -o project
+nax c README.md src docs -o project
 nax l project.nax
-nax cat project.nax src/main.cpp
 nax t project.nax
 nax d project.nax -C restored --no-clobber
 ```
 
-Use `-e` when creating an encrypted archive. To preview an update, run
-`nax rm project.nax 'docs/*' --dry-run`. The commands `l` and `d` also
-read tar, zip and other formats supported by libarchive.
+Use `-e` to encrypt a new archive. The commands `l` and `d` also read tar,
+zip and other formats supported by libarchive.
+
+## Read without extracting
+
+```sh
+nax probe project.nax --json
+nax peek project.nax --budget 4K
+nax grep project.nax 'TODO' src/ --json
+nax peek project.nax src/main.cpp --limit 1024
+nax cat project.nax src/main.cpp
+```
+
+Pass a match's path and byte offset to `peek --offset N`. For
+[remote reads](docs/CLI.md#remote-nax), use a direct HTTP(S) URL with
+byte ranges and a strong ETag. Run `nax help grep --json` for options
+and limits.
 
 ## Build
 

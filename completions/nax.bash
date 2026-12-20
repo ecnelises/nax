@@ -2,8 +2,12 @@ _nax() {
     local cmd=${COMP_WORDS[1]} cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
     local words="" opts="--help --help-all --password --password-stdin --no-input" kind=file item
     local pack="--chdir --git-ignore --level --threads --quiet --no-smart-group --no-dedup --no-xattrs --keep-parents --strip-components --absolute-paths --page-size"
+    local commands="c d l t a rm info compact passwd cat probe peek grep diff capabilities completion"
     if (( COMP_CWORD == 1 )); then
-        words="c d l t a rm info compact passwd cat diff capabilities completion --help --version"
+        words="$commands help --help --version"
+    elif [[ $cmd == help ]]; then
+        words="--json"
+        (( COMP_CWORD == 2 )) && words="$commands $words"
     elif [[ $cmd == completion ]]; then
         words="bash zsh fish"
     else
@@ -15,7 +19,10 @@ _nax() {
             a|append) opts="$opts $pack --dry-run"; (( COMP_CWORD == 2 )) && kind=nax ;;
             rm|remove) opts="$opts --dry-run --quiet"; kind=nax ;;
             diff) kind=nax; (( COMP_CWORD > 2 )) && kind=directory ;;
-            cat) kind=nax ;;
+            cat|info) kind=nax ;;
+            probe) opts="--help --json --jsonl" ;;
+            peek) opts="$opts --limit --offset --tail --budget"; kind=nax ;;
+            grep) opts="$opts --limit --budget"; kind=nax ;;
             capabilities) opts="--help --json" ;;
             t|test|verify) opts="$opts --quiet --threads"; kind=nax ;;
             passwd|rekey) opts="$opts --new-password --quiet"; kind=nax ;;
@@ -25,6 +32,7 @@ _nax() {
             -C|--chdir) kind=directory ;;
             -o|--out|--output) case $cmd in d|x|extract|decompress) kind=directory ;; *) kind=file ;; esac ;;
             -l|--level) words="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22" ;;
+            --budget) words="4K 8K 16K 64K" ;;
             *) [[ $cur == -* ]] && words=$opts ;;
         esac
     fi

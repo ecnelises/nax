@@ -28,7 +28,7 @@ export inline constexpr std::array<std::byte, 4> FOOTER_MAGIC{
     std::byte{'X'}, std::byte{'A'}, std::byte{'N'}, std::byte{0x01}};
 
 export inline constexpr std::uint16_t FORMAT_VERSION_MAJOR = 1;
-export inline constexpr std::uint16_t FORMAT_VERSION_MINOR = 0;
+export inline constexpr std::uint16_t FORMAT_VERSION_MINOR = 1;
 
 export inline constexpr std::size_t FILE_HEADER_SIZE = 160;
 export inline constexpr std::size_t FILE_FOOTER_SIZE = 64;
@@ -63,7 +63,7 @@ export [[nodiscard]] constexpr std::string_view group_category_name(GroupCategor
 
 export struct FileHeader {
   std::uint16_t version_major = FORMAT_VERSION_MAJOR;
-  std::uint16_t version_minor = FORMAT_VERSION_MINOR;
+  std::uint16_t version_minor = 0;  // Upgrade only when emitting a v1.1 feature.
   std::uint32_t flags = ArchiveFlagNone;
   std::array<std::byte, 16> archive_uuid{};
   KdfParams kdf{};
@@ -250,11 +250,37 @@ export struct ExtentRecord {
   std::uint64_t length = 0;
 };
 
+// A file commitment over whole pages, independent of physical offsets and IDs.
+// Include the size and each boundary so that order and the final tail are bound.
+export class PageDigest {
+ public:
+  explicit PageDigest(std::uint64_t size) {
+    constexpr std::string_view domain = "NAX1-PAGES";
+    hash_.update(std::as_bytes(std::span(domain)));
+    length(size);
+  }
+
+  void add(std::uint64_t size, const Sha256Digest& digest) {
+    length(size);
+    hash_.update(digest);
+  }
+  Sha256Digest finalize() { return hash_.finalize(); }
+
+ private:
+  void length(std::uint64_t value) {
+    std::array<std::byte, 8> bytes;
+    for (unsigned i = 0; i < 8; ++i) bytes[i] = std::byte(value >> (8 * i));
+    hash_.update(bytes);
+  }
+  Sha256Hasher hash_;
+};
+
 export enum class TlvTag : std::uint16_t {
   PosixMeta = 1,
   BsdFlags = 2,
   WinAttrs = 3,
   Xattrs = 4,
+  PageDigest = 5,
 };
 
 export struct ArchiveEntry {
@@ -265,6 +291,7 @@ export struct ArchiveEntry {
   std::int64_t mtime_ns = 0;
   std::int64_t btime_ns = 0;
   Sha256Digest content_sha256{};
+  bool page_digest = false;
   std::vector<ExtentRecord> extents;
   NativeMetadata platform_meta;
 };
@@ -273,13 +300,13 @@ class StringPool {
  public:
   std::pair<std::uint32_t, std::uint32_t> intern(std::string_view s) {
     if (s.empty()) return {0U, 0U};
-    if (auto it = map_.find(std::string(s)); it != map_.end()) {
+    if (auto it = map_.find(s); it != map_.end()) {
       return it->second;
     }
     const std::uint32_t off = static_cast<std::uint32_t>(blob_.size());
     const std::uint32_t len = static_cast<std::uint32_t>(s.size());
     blob_.append(s);
-    map_.emplace(std::string(s), std::pair{off, len});
+    map_.emplace(s, std::pair{off, len});
     return {off, len};
   }
 
@@ -287,7 +314,8 @@ class StringPool {
 
  private:
   std::string blob_;
-  std::unordered_map<std::string, std::pair<std::uint32_t, std::uint32_t>> map_;
+  // Interned views refer to the immutable index for the duration of serialize().
+  std::unordered_map<std::string_view, std::pair<std::uint32_t, std::uint32_t>> map_;
 };
 
 export struct ArchiveIndex {
@@ -334,7 +362,7 @@ export struct ArchiveIndex {
     }
 
     BinaryWriter w;
-    w.reserve(pool.blob().size() + groups.size() * 24 + pages.size() * 80 + entries.size() * 128 + 64);
+    w.reserve(pool.blob().size() + groups.size() * 24 + pages.size() * 80 + entries.size() * 144 + 64);
 
     w.write_u64(dead_bytes);
     w.write_u64(pool.blob().size());
@@ -391,8 +419,13 @@ export struct ArchiveIndex {
       if (e.platform_meta.has_bsd_flags) ++tlv_count;
       if (e.platform_meta.has_win_attrs) ++tlv_count;
       if (!e.platform_meta.xattrs.empty()) ++tlv_count;
+      if (e.page_digest) ++tlv_count;
       w.write_u16(tlv_count);
 
+      if (e.page_digest) {
+        w.write_u16(static_cast<std::uint16_t>(TlvTag::PageDigest));
+        w.write_u32(0);
+      }
       if (e.platform_meta.has_posix) {
         w.write_u16(static_cast<std::uint16_t>(TlvTag::PosixMeta));
         w.write_u32(28);
@@ -565,6 +598,11 @@ export struct ArchiveIndex {
 
         BinaryReader tr(*vbytes);
         switch (static_cast<TlvTag>(*tag)) {
+          case TlvTag::PageDigest:
+            if (*vlen || e.page_digest || e.kind != EntryKind::Regular || e.extents.size() < 2)
+              return fail(ErrorCode::FormatError, "Invalid page digest marker");
+            e.page_digest = true;
+            break;
           case TlvTag::PosixMeta: {
             auto mode = tr.read_u32();
             auto uid = tr.read_u32();

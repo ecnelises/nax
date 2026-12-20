@@ -1,4 +1,4 @@
-# NAX Binary Archive Format Specification (v1.0)
+# NAX Binary Archive Format Specification (v1.0 and v1.1)
 
 All multi-byte integers are encoded in **little-endian** byte order. All paths and text metadata are **UTF-8**.
 
@@ -39,7 +39,7 @@ to be decompressed for a single-file read.
 | --- | --- | --- | --- |
 | `0` | `4` | `magic` | `N A X \x01` (`0x4E 0x41 0x58 0x01`) |
 | `4` | `2` | `version_major` | `1` |
-| `6` | `2` | `version_minor` | `0` |
+| `6` | `2` | `version_minor` | `0` or `1` |
 | `8` | `4` | `flags` | Bit 0: `EncryptedData` (`1`), Bit 1: `EncryptedIndex` (`2`) |
 | `12` | `16` | `archive_uuid` | CSPRNG 128-bit archive UUID (bound into all AEAD AADs) |
 | `28` | `1` | `kdf_alg` | `0` = None, `1` = Argon2id, `2` = Scrypt |
@@ -99,15 +99,43 @@ Uncompressed `ArchiveIndex` payload:
      - `Tag 2 (BsdFlags)`: `u32 st_flags` (macOS `UF_HIDDEN`, etc.)
      - `Tag 3 (WinAttrs)`: `u32 dwFileAttributes` (`READONLY/HIDDEN/SYSTEM/ARCHIVE`)
      - `Tag 4 (Xattrs)`: `u32 count` + `(u32 key_off, u32 key_len, u32 val_len, u8[val_len])[]`
+     - `Tag 5 (PageDigest)`, v1.1 only. A zero-length marker changing the interpretation of `content_sha256` as described below.
      - Unknown TLV tags are length-delimited. See the update rules below.
 
+### File digests and page reuse
+
+An unmarked regular entry stores SHA-256 of its complete byte stream, including
+the empty stream. A marked entry must be regular, have exactly one marker and
+contain at least two extents. Each extent covers a nonempty page in full, with
+offset zero. The entry stores SHA-256 of the following byte sequence.
+
+```text
+ASCII("NAX1-PAGES") || u64(file_size) ||
+    (u64(page.raw_size) || page.raw_sha256[32]) for each extent in logical order
+```
+
+There is no terminating NUL. The sizes are little-endian and digests are raw
+bytes. Repeated page references contribute once per occurrence. The reader
+checks the ordered digest against the index, then checks decoded data against
+each referenced page digest during verification or extraction. Restore
+readback compares the actual bytes at each logical offset with the same
+page digest. Changing the page boundaries can change the file digest.
+Moving a page during compaction leaves it unchanged.
+
+Group codec and level are defaults. Always decode using the page's actual
+codec. A Store group can contain Zstd pages when interior data compresses
+well. Deduplication may reuse a whole page from another group. Use that
+page's original group ID, page ID and codec for AEAD.
 
 ## 6. Compatibility
 
 The archive format version is independent of the CLI version. This reader
-accepts v1.0. A newer minor or major version, nonzero reserved header bytes,
+accepts v1.0 and v1.1. New archives start at v1.0. Writing a marked entry
+during creation or append raises the minor version to 1. Older readers
+reject these archives. Unmarked and marked entries can coexist in v1.1.
+A newer minor or major version, nonzero reserved header bytes,
 unknown header or page flags, and unrecognized group categories or codecs
-are unsupported. No new fields were added for these checks.
+are unsupported.
 
 Unknown entry TLVs can be skipped for reading. An index with unknown TLVs,
 extra bytes in a known TLV or trailing index data cannot be rewritten by
@@ -124,6 +152,6 @@ the recorded algorithm. Scrypt uses N=32768, r=8, p=1. A writer without
 Argon2id may select Scrypt when wrapping a key. A reader cannot substitute
 one for the other.
 
-See `tests/compatibility.py` in the source tree for a minimal Store
-archive built from these tables and [the build guide](BUILD.md) for
+See `tests/compatibility.py` in the source tree for independent Store
+fixtures built from these tables and [the build guide](BUILD.md) for
 cross-version checks.

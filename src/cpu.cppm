@@ -1,5 +1,12 @@
 module;
 
+// The RV64 instruction-count harness builds this module without a C++ runtime.
+#if __STDC_HOSTED__
+#  include <algorithm>
+#  include <bit>
+#  include <string_view>
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64)
 #  include <immintrin.h>
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -30,6 +37,51 @@ namespace nax::cpu {
 
 using Byte = unsigned char;
 using Size = decltype(sizeof(0));
+
+#if __STDC_HOSTED__
+// Count newlines while ruling out 16 candidate starts at a time. All
+// potential matches still undergo a complete byte comparison.
+export inline Size find_literal(std::string_view bytes, std::string_view text, Size& lines) noexcept {
+  lines = 0;
+  Size i = 0;
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
+  if (text.size() >= 2 && bytes.size() >= text.size()) {
+    const auto starts = bytes.size() - text.size() + 1;
+    auto last = text.find_last_not_of(text.front());
+    if (last == text.npos) last = text.size() - 1;
+    for (; starts - i >= 16; i += 16) {
+      const auto* p = bytes.data() + i;
+#  if defined(__aarch64__) || defined(_M_ARM64)
+      const auto block = vld1q_u8(reinterpret_cast<const Byte*>(p));
+      const auto tail = vld1q_u8(reinterpret_cast<const Byte*>(p + last));
+      const auto hits = vandq_u8(vceqq_u8(block, vdupq_n_u8(text.front())),
+                                 vceqq_u8(tail, vdupq_n_u8(text[last])));
+      const bool possible = vmaxvq_u8(hits) != 0;
+      const auto nl = vaddvq_u8(vshrq_n_u8(vceqq_u8(block, vdupq_n_u8('\n')), 7));
+#  else
+      const auto block = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+      const auto tail = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + last));
+      const auto hits = _mm_and_si128(_mm_cmpeq_epi8(block, _mm_set1_epi8(text.front())),
+                                     _mm_cmpeq_epi8(tail, _mm_set1_epi8(text[last])));
+      const bool possible = _mm_movemask_epi8(hits) != 0;
+      const auto nl = std::popcount(unsigned(_mm_movemask_epi8(_mm_cmpeq_epi8(block, _mm_set1_epi8('\n')))));
+#  endif
+      if (possible) {
+        const auto hit = bytes.substr(i, text.size() + 15).find(text);
+        if (hit != bytes.npos) {
+          lines += std::ranges::count(bytes.substr(i, hit), '\n');
+          return i + hit;
+        }
+      }
+      lines += nl;
+    }
+  }
+#endif
+  const auto pos = bytes.find(text, i);
+  lines += std::ranges::count(bytes.substr(i, pos == bytes.npos ? pos : pos - i), '\n');
+  return pos;
+}
+#endif
 
 // Fast path for bytes that cannot be controls. The scalar path handles
 // whitespace exceptions, NUL and the exact 90% threshold.

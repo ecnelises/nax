@@ -62,14 +62,14 @@ export class ProgressTracker {
   }
 
   void advance(std::uint64_t delta_bytes, std::uint64_t delta_files, std::string_view item) {
+    if (!term_.is_tty || quiet_) return;
     done_bytes_.fetch_add(delta_bytes, std::memory_order_relaxed);
     done_files_.fetch_add(delta_files, std::memory_order_relaxed);
-    if (!term_.is_tty || quiet_) return;
 
     std::lock_guard lk(mu_);
-    if (!item.empty()) current_item_ = std::string(item);
     const auto now = std::chrono::steady_clock::now();
     if (now - last_draw_ < std::chrono::milliseconds(50)) return;
+    if (!item.empty()) current_item_ = item;
     last_draw_ = now;
     draw_locked(now);
   }

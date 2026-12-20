@@ -1,7 +1,9 @@
 # Building nax
 
-Use CMake 3.28+, Ninja, OpenSSL 3.2+, libarchive and zstd. Python 3.9+
-enables the v1 compatibility test. Install mandoc for manual page checks.
+Use CMake 3.28+, Ninja, OpenSSL 3.2+ (libssl and libcrypto), libarchive
+and zstd. Python 3.9+ enables format and HTTP range tests. The latter
+skips when loopback sockets are forbidden and exercises TLS when the
+openssl command is available. Install mandoc for manual page checks.
 On Apple Silicon, use Homebrew LLVM 21 with its matching clang-scan-deps.
 
 ## macOS development build
@@ -127,8 +129,9 @@ glibc requirements may vary). After building with the Linux preset, run
 
 ## Comparing two versions
 
-Run the same four archive modes in both directions. Each executable must support
-`nax c output.nax tree`, `verify` and `d`. The first must also support `cat`.
+The four small-file v1.0 cases run in both directions. Each executable must support
+`nax c output.nax tree`, `verify` and `d`. The first also reads independent v1.0
+and v1.1 fixtures using `cat`, `list --json`, `verify` and `d`.
 
 ```sh
 python3 tests/compatibility.py build/portable/nax /path/to/older/nax

@@ -60,12 +60,14 @@ target_sources(nax_modules
       src/core.cppm
       src/cpu.cppm
       src/platform.cppm
+      src/source.cppm
       src/crypto.cppm
       src/codec.cppm
       src/format.cppm
       src/classifier.cppm
       src/ui.cppm
       src/archive.cppm
+      src/query.cppm
       src/legacy.cppm
       src/cli.cppm
 )
@@ -74,7 +76,7 @@ if(NAX_MACOS_PORTABLE)
   include(cmake/PortableMac.cmake)
 else()
   target_link_libraries(nax_modules PUBLIC
-    OpenSSL::Crypto LibArchive::LibArchive ${NAX_ZSTD_TARGET} Threads::Threads)
+    OpenSSL::SSL OpenSSL::Crypto LibArchive::LibArchive ${NAX_ZSTD_TARGET} Threads::Threads)
 endif()
 
 if(MSVC)
@@ -128,6 +130,9 @@ find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME v1_compatibility COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/compatibility.py" "$<TARGET_FILE:nax>")
+  add_test(NAME http_ranges COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/ranges.py" "$<TARGET_FILE:nax>")
+  set_tests_properties(http_ranges PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
 endif()
 
 include(GNUInstallDirs)

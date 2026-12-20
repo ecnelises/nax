@@ -35,7 +35,8 @@ export [[nodiscard]] constexpr std::string_view codec_name(CodecId id) noexcept 
 export [[nodiscard]] inline Result<std::pair<CodecId, std::vector<std::byte>>> compress_page_payload(
     CodecId requested,
     int level,
-    std::vector<std::byte> raw) {
+    std::vector<std::byte> raw,
+    bool adaptive = false) {
   if (requested == CodecId::Store || raw.empty()) {
     return std::pair<CodecId, std::vector<std::byte>>{
         CodecId::Store, std::move(raw)};
@@ -50,6 +51,18 @@ export [[nodiscard]] inline Result<std::pair<CodecId, std::vector<std::byte>>> c
   thread_local std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context(
       ZSTD_createCCtx(), ZSTD_freeCCtx);
   if (!context) return fail(ErrorCode::CodecError, "Cannot allocate Zstd context");
+  // More search can yield *larger* frames on structured text. Spend at most
+  // 1/8 of the page on trial input, reusing both the context and output buffer.
+  constexpr std::size_t probe = 16 * 1024;
+  if (adaptive && level > 1 && raw.size() >= 16 * probe) {
+    const auto* sample = raw.data() + (raw.size() - probe) / 2;
+    auto trial = [&](int candidate) {
+      return ZSTD_compressCCtx(context.get(), out.data(), out.size(), sample, probe, candidate);
+    };
+    const auto fast = trial(1);
+    const auto standard = trial(level);
+    if (!ZSTD_isError(fast) && !ZSTD_isError(standard) && fast <= standard) level = 1;
+  }
   const std::size_t compressed_sz = ZSTD_compressCCtx(
       context.get(), out.data(), out.size(), raw.data(), raw.size(), level);
   if (ZSTD_isError(compressed_sz)) {

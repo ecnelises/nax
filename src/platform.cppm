@@ -50,6 +50,7 @@ module;
 #    include <sys/xattr.h>
 #  elif defined(__linux__)
 #    include <linux/fs.h>
+#    include <sys/syscall.h>
 #    include <sys/xattr.h>
 #  endif
 #endif
@@ -75,6 +76,22 @@ export inline std::error_code publish_exclusive(const fs::path& staged, const fs
   fs::create_hard_link(staged, dest, ec);
   return ec;
 #endif
+}
+
+// A directory cannot use the hard-link fallback used for individual files.
+export inline std::error_code publish_tree(const fs::path& staged, const fs::path& dest) {
+#if defined(_WIN32) || defined(__APPLE__)
+  return publish_exclusive(staged, dest);
+#elif defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+  if (::syscall(SYS_renameat2, AT_FDCWD, staged.c_str(), AT_FDCWD, dest.c_str(), RENAME_NOREPLACE) == 0)
+    return {};
+  if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP)
+    return {errno, std::generic_category()};
+#else
+  (void)staged;
+  (void)dest;
+#endif
+  return std::make_error_code(std::errc::operation_not_supported);
 }
 
 export enum class EntryKind : std::uint8_t {
@@ -494,8 +511,6 @@ export class RandomAccessFile {
 
 export [[nodiscard]] inline Result<bool> clone_file_cow(const fs::path& src, const fs::path& dst) {
 #if defined(__APPLE__)
-  std::error_code ec;
-  fs::remove(dst, ec);
   if (::clonefile(src.c_str(), dst.c_str(), 0) == 0) {
     return true;
   }
@@ -508,7 +523,7 @@ export [[nodiscard]] inline Result<bool> clone_file_cow(const fs::path& src, con
   if (sfd < 0) {
     return std::unexpected(errno_error(ErrorCode::IoError, std::format("open '{}'", src.string())));
   }
-  int dfd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  int dfd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
   if (dfd < 0) {
     int err = errno;
     ::close(sfd);
@@ -558,7 +573,7 @@ export [[nodiscard]] inline Result<bool> clone_or_copy_file(
   if (!ssz) return std::unexpected(ssz.error());
   const std::uint64_t total = prefix_limit ? std::min(*prefix_limit, *ssz) : *ssz;
 
-  auto df = RandomAccessFile::open(dst, FileOpenMode::CreateTruncateReadWrite);
+  auto df = RandomAccessFile::open(dst, FileOpenMode::CreateExclusive);
   if (!df) return std::unexpected(df.error());
 
   std::vector<std::byte> buf(1024 * 1024);

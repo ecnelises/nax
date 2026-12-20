@@ -5,6 +5,7 @@ module;
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -93,58 +94,127 @@ inline bool looks_like_text(std::span<const std::byte> sample) noexcept {
   return cpu::text_sample(reinterpret_cast<const unsigned char*>(sample.data()), sample.size());
 }
 
-inline bool has_compressed_magic(std::span<const std::byte> head) noexcept {
-  if (starts_with_bytes(head, {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A})) return true;  // PNG
-  if (starts_with_bytes(head, {0xFF, 0xD8, 0xFF})) return true;                                // JPEG
-  if (starts_with_bytes(head, {0x50, 0x4B, 0x03, 0x04})) return true;                          // ZIP
-  if (starts_with_bytes(head, {0x28, 0xB5, 0x2F, 0xFD})) return true;                          // ZSTD
-  if (starts_with_bytes(head, {0x1F, 0x8B, 0x08})) return true;                                // GZIP
-  if (starts_with_bytes(head, {0x42, 0x5A, 0x68})) return true;                                // BZIP2
-  if (starts_with_bytes(head, {0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00})) return true;              // XZ
-  if (starts_with_bytes(head, {0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C})) return true;              // 7z
-  if (starts_with_bytes(head, {0x4E, 0x41, 0x58, 0x01})) return true;                          // NAX
-  if (head.size() >= 8 && static_cast<char>(head[4]) == 'f' && static_cast<char>(head[5]) == 't' &&
-      static_cast<char>(head[6]) == 'y' && static_cast<char>(head[7]) == 'p') {                // MP4/MOV
-    return true;
+// Return the longest complete UTF-8 prefix when the byte limit cuts a
+// character. Invalid encodings and terminal control bytes require hex.
+export inline std::optional<std::size_t> preview_text_length(std::span<const std::byte> bytes, bool eof) {
+  const auto* s = reinterpret_cast<const unsigned char*>(bytes.data());
+  for (std::size_t i = 0; i < bytes.size();) {
+    const unsigned b = s[i];
+    if ((b < 32 && b != '\t' && b != '\r' && b != '\n') || b == 127) return std::nullopt;
+    if (b < 128) { ++i; continue; }
+    if (b < 0xc2 || b > 0xf4) return std::nullopt;
+    const unsigned width = b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
+    for (unsigned j = 1; j < width; ++j) {
+      if (i + j == bytes.size()) {
+        if (eof || !i) return std::nullopt;
+        return i;
+      }
+      const unsigned c = s[i + j];
+      if (c < 0x80 || c > 0xbf) return std::nullopt;
+      if (j == 1 && ((b == 0xe0 && c < 0xa0) || (b == 0xed && c > 0x9f) ||
+                     (b == 0xf0 && c < 0x90) || (b == 0xf4 && c > 0x8f) ||
+                     (b == 0xc2 && c < 0xa0))) return std::nullopt;
+    }
+    i += width;
   }
-  return false;
+  return bytes.size();
 }
 
-inline bool has_executable_magic(std::span<const std::byte> head) noexcept {
-  if (starts_with_bytes(head, {0x7F, 'E', 'L', 'F'})) return true;                             // ELF
-  if (starts_with_bytes(head, {0x00, 'a', 's', 'm'})) return true;                             // WASM
-  if (starts_with_bytes(head, {'M', 'Z'})) return true;                                        // PE/MZ
-  if (head.size() >= 4) {
-    const std::uint32_t m =
-        static_cast<std::uint32_t>(static_cast<std::uint8_t>(head[0])) |
-        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(head[1])) << 8) |
-        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(head[2])) << 16) |
-        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(head[3])) << 24);
-    if (m == 0xFEEDFACEU || m == 0xFEEDFACFU || m == 0xCEFAEDFEU ||
-        m == 0xCFFAEDFEU || m == 0xBEBAFECAU || m == 0xCAFEBABEU) {
-      return true;  // Mach-O
-    }
-  }
-  return false;
+// A tail may start inside a character. Look behind in the same extent
+// only, so a binary prefix or a neighbouring file cannot be dropped as text.
+inline bool continuation(std::byte b) { return (std::to_integer<unsigned>(b) & 0xc0) == 0x80; }
+
+export inline std::size_t partial_character(std::span<const std::byte> extent, std::size_t pos) {
+  if (pos >= extent.size() || !continuation(extent[pos])) return 0;
+  auto start = pos;
+  while (start && pos - start < 3 && continuation(extent[start])) --start;
+  auto end = pos;
+  while (end < extent.size() && end - start < 4 && continuation(extent[end])) ++end;
+  if (end == extent.size() || !preview_text_length(extent.subspan(start, end - start), true)) return 0;
+  return end - pos;
+}
+
+inline std::string_view compressed_signature(std::span<const std::byte> h) noexcept {
+  if (starts_with_bytes(h, {'N','A','X',1})) return "nax";
+  if (starts_with_bytes(h, {'P','K',3,4}) || starts_with_bytes(h, {'P','K',5,6})) return "zip";
+  if (starts_with_bytes(h, {0x37,0x7a,0xbc,0xaf,0x27,0x1c})) return "7z";
+  if (starts_with_bytes(h, {0x28,0xb5,0x2f,0xfd})) return "zstd";
+  if (starts_with_bytes(h, {0x04,0x22,0x4d,0x18})) return "lz4";
+  if (starts_with_bytes(h, {0x1f,0x8b,8})) return "gzip";
+  if (starts_with_bytes(h, {'B','Z','h'})) return "bzip2";
+  if (starts_with_bytes(h, {0xfd,0x37,0x7a,0x58,0x5a,0})) return "xz";
+  if (starts_with_bytes(h, {0x89,'P','N','G',13,10,26,10})) return "png";
+  if (starts_with_bytes(h, {0xff,0xd8,0xff})) return "jpeg";
+  if (starts_with_bytes(h, {'G','I','F','8','7','a'}) ||
+      starts_with_bytes(h, {'G','I','F','8','9','a'})) return "gif";
+  if (h.size() >= 12 && starts_with_bytes(h, {'R','I','F','F'}) &&
+      starts_with_bytes(h.subspan(8), {'W','E','B','P'})) return "webp";
+  if (h.size() >= 12 && starts_with_bytes(h.subspan(4), {'f','t','y','p'})) return "iso-bmff";
+  return {};
+}
+
+inline std::string_view executable_signature(std::span<const std::byte> h) noexcept {
+  if (starts_with_bytes(h, {0x7f,'E','L','F'})) return "elf";
+  if (starts_with_bytes(h, {0,'a','s','m'})) return "wasm";
+  if (starts_with_bytes(h, {'M','Z'})) return "mz";
+  if (starts_with_bytes(h, {0xfe,0xed,0xfa,0xce}) || starts_with_bytes(h, {0xfe,0xed,0xfa,0xcf}) ||
+      starts_with_bytes(h, {0xce,0xfa,0xed,0xfe}) || starts_with_bytes(h, {0xcf,0xfa,0xed,0xfe}))
+    return "mach-o";
+  // CAFEBABE also begins Java class files.
+  if (starts_with_bytes(h, {0xca,0xfe,0xba,0xbe}) || starts_with_bytes(h, {0xbe,0xba,0xfe,0xca}))
+    return "fat-or-class";
+  return {};
+}
+
+export struct FileClassification {
+  std::string_view format;
+  GroupCategory group;
+  std::string_view reason;
+};
+
+// Format describes the bytes. The group is a packing hint, never a promise
+// that a file is a valid archive or that its pages will use a particular codec.
+export [[nodiscard]] inline FileClassification classify_sample(
+    const fs::path& path, std::span<const std::byte> head) {
+  using enum GroupCategory;
+  if (head.empty()) return {"empty", DefaultData, "empty"};
+  if (auto sig = compressed_signature(head); !sig.empty()) return {sig, StoreMedia, "signature"};
+  if (head.size() >= 512 && starts_with_bytes(head.subspan(257), {'u','s','t','a','r'}))
+    return {"tar", DefaultData, "signature"};
+  if (head.size() >= 16 && std::memcmp(head.data(), "SQLite format 3", 16) == 0)
+    return {"sqlite", DefaultData, "signature"};
+  if (auto sig = executable_signature(head); !sig.empty()) return {sig, FastBinary, "signature"};
+  if (head.size() >= 512 && compute_shannon_entropy(head) > 7.65)
+    return {"binary", StoreMedia, "high_entropy"};
+  if (starts_with_bytes(head, {0xff,0xfe}) || starts_with_bytes(head, {0xfe,0xff}))
+    return {"text", TextHigh, "bom"};
+  if (looks_like_text(head) && preview_text_length(head, head.size() < 4096))
+    return {"text", TextHigh, "text_sample"};
+  const std::string ext = to_ascii_lower(path.extension().string());
+  if (is_known_media_or_compressed_ext(ext)) return {"binary", StoreMedia, "extension"};
+  if (is_known_binary_ext(ext)) return {"binary", FastBinary, "extension"};
+  if (is_known_text_filename(path) && std::ranges::find(head, std::byte{}) == head.end())
+    return {"binary", TextHigh, "filename"};
+  return {"binary", DefaultData, "fallback"};
 }
 
 export [[nodiscard]] inline GroupCategory classify_file(
-    const fs::path& path, std::span<const std::byte> head_4k) {
-  const std::string ext = to_ascii_lower(path.extension().string());
+    const fs::path& path, std::span<const std::byte> head) {
+  return classify_sample(path, head).group;
+}
 
-  if (is_known_media_or_compressed_ext(ext) || has_compressed_magic(head_4k)) {
-    return GroupCategory::StoreMedia;
-  }
-  if (head_4k.size() >= 512 && compute_shannon_entropy(head_4k) > 7.65) {
-    return GroupCategory::StoreMedia;
-  }
-  if (has_executable_magic(head_4k) || is_known_binary_ext(ext)) {
-    return GroupCategory::FastBinary;
-  }
-  if (is_known_text_filename(path) || looks_like_text(head_4k)) {
-    return GroupCategory::TextHigh;
-  }
-  return GroupCategory::DefaultData;
+// Entropy describes the byte histogram, not long-distance matches. A repeated
+// block of random bytes can have the same histogram as an incompressible page.
+// Search at byte granularity so a record need not have a power-of-two
+// stride. A match only triggers a compression attempt, never page reuse.
+export [[nodiscard]] inline bool try_store_compression(std::span<const std::byte> raw) noexcept {
+  if (raw.size() < 16384) return false;
+  const auto middle = raw.subspan(raw.size() / 2);
+  if (compute_shannon_entropy(middle.first(4096)) <= 7.65) return true;
+  constexpr std::size_t anchor = 32;
+  const std::string_view sample(reinterpret_cast<const char*>(middle.data()),
+                                std::min<std::size_t>(middle.size(), 128 * 1024 + anchor));
+  return sample.substr(anchor).contains(sample.substr(0, anchor));
 }
 
 export [[nodiscard]] inline GroupRecord make_default_group(
@@ -160,7 +230,7 @@ export [[nodiscard]] inline GroupRecord make_default_group(
     case GroupCategory::StoreMedia:
       g.default_codec = CodecId::Store;
       g.codec_level = 0;
-      g.target_page_size = 4U * 1024U * 1024U;
+      g.target_page_size = 2U * 1024U * 1024U;
       break;
     case GroupCategory::TextHigh:
       g.default_codec = CodecId::Zstd;
@@ -168,19 +238,15 @@ export [[nodiscard]] inline GroupRecord make_default_group(
       g.target_page_size = 512U * 1024U;
       break;
     case GroupCategory::FastBinary:
-      g.default_codec = CodecId::Zstd;
-      g.codec_level = (level_override >= 1) ? level_override : 3;
-      g.target_page_size = 8U * 1024U * 1024U;
-      break;
     case GroupCategory::DefaultData:
       g.default_codec = CodecId::Zstd;
       g.codec_level = (level_override >= 1) ? level_override : 3;
-      g.target_page_size = 8U * 1024U * 1024U;
+      g.target_page_size = 2U * 1024U * 1024U;
       break;
     case GroupCategory::Uniform:
       g.default_codec = (level_override == 0) ? CodecId::Store : CodecId::Zstd;
       g.codec_level = (level_override >= 0) ? level_override : 3;
-      g.target_page_size = 8U * 1024U * 1024U;
+      g.target_page_size = 2U * 1024U * 1024U;
       break;
   }
   if (page_size_override > 0) {

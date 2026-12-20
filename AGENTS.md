@@ -18,30 +18,33 @@
 
 ## Module Dependency DAG
 
-Dependencies must remain strictly acyclic:
+Dependencies must remain strictly acyclic. The modules below appear in dependency order.
 
 ```text
-nax.core
-  ├── nax.platform
-  ├── nax.crypto
-  └── nax.codec
-        └── nax.format ── nax.classifier ── nax.ui
-                                  │
-                            nax.archive ── nax.legacy
-                                  │
-                               nax.cli ── src/main.cpp
+nax.core     nax.cpu        nax.completion
+nax.platform nax.crypto     nax.codec
+nax.source   nax.format     nax.ui
+nax.classifier
+nax.archive
+nax.query    nax.legacy
+nax.cli
+src/main.cpp
 ```
 
 | Module | File | Responsibility |
 | --- | --- | --- |
 | `nax.core` | [src/core.cppm](src/core.cppm) | `Error`, `Result<T>` (`std::expected`), `Sha256Digest`, `BinaryWriter`/`BinaryReader`, formatting helpers |
+| `nax.cpu` | [src/cpu.cppm](src/cpu.cppm) | Text sampling, literal search and newline counting |
+| `nax.completion` | [src/completion.cppm.in](src/completion.cppm.in) | Shell completion scripts embedded at configure time |
 | `nax.platform` | [src/platform.cppm](src/platform.cppm) | Positional `RandomAccessFile` (`pread`/`pwrite`/`OVERLAPPED`), `clone_file_cow` (`clonefile`/`FICLONE`), POSIX/macOS `xattr`/Windows metadata, TTY & password prompt |
+| `nax.source` | [src/source.cppm](src/source.cppm) | Positional reads from local files or HTTP(S) ranges pinned to one ETag |
 | `nax.crypto` | [src/crypto.cppm](src/crypto.cppm) | OpenSSL 3 SHA-256, CSPRNG, Argon2id/Scrypt KDF, AES-256-GCM AEAD, key wrapping, AAD builders |
 | `nax.codec` | [src/codec.cppm](src/codec.cppm) | Zstd & Store page compression/decompression with auto-downgrade when compressed >= raw |
-| `nax.format` | [src/format.cppm](src/format.cppm) | `NAX\x01` 160B header, `XAN\x01` 64B footer, `.strtab`, Group/Page/Entry/Extent/TLV serialization |
+| `nax.format` | [src/format.cppm](src/format.cppm) | `NAX\x01` 160B header, `XAN\x01` 64B footer, `.strtab`, v1.0 and v1.1 index serialization including PageDigest |
 | `nax.classifier` | [src/classifier.cppm](src/classifier.cppm) | Magic + Shannon entropy classifier, natural path normalization, `.gitignore` globbing, traversal/symlink guards |
 | `nax.ui` | [src/ui.cppm](src/ui.cppm) | TTY-aware ANSI styling and Ninja-style throttled progress bar |
-| `nax.archive` | [src/archive.cppm](src/archive.cppm) | Bounded thread pool, dedup, parallel create/extract/verify, CoW transactional `append`/`rm`/`compact`/`passwd` |
+| `nax.archive` | [src/archive.cppm](src/archive.cppm) | File probing, checked member reads, bounded thread pool, dedup, parallel create/extract/verify, CoW transactional `append`/`rm`/`compact`/`passwd` |
+| `nax.query` | [src/query.cppm](src/query.cppm) | Project entry point selection for `peek` and cross-page literal search for `grep` |
 | `nax.legacy` | [src/legacy.cppm](src/legacy.cppm) | Read-only `libarchive` listing & 2-pass anti-tar-bomb safe extraction for `.tar.*`/`.zip`/`.7z` |
 | `nax.cli` | [src/cli.cppm](src/cli.cppm) | CLI argument parsing, tree/long/JSON/info rendering, subcommand dispatch |
 

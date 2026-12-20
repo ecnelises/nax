@@ -38,7 +38,7 @@ fetch https://www.libarchive.org/downloads/libarchive-3.8.7.tar.xz \
   cd openssl-3.6.4
   ./Configure darwin64-arm64-cc no-shared no-tests no-module no-autoload-config --prefix="$prefix"
   make -s -j"$jobs" build_libs
-  cp libcrypto.a "$prefix/lib/"
+  cp libssl.a libcrypto.a "$prefix/lib/"
   cp -R include/openssl "$prefix/include/"
   cp LICENSE.txt "$prefix/licenses/OpenSSL.txt"
 )
